@@ -39,9 +39,14 @@ import { db, dbConfigured, migrate } from "./db";
 
 /** The account whose holdings back CAPX's tokens, and the pledgor's broker. */
 const INVESTOR_ACCOUNT = (process.env.DSE_CSD_INVESTOR_ACCOUNT ?? "").trim();
-const BROKER_CODE = (process.env.DSE_CSD_BROKER_CODE ?? "").trim();
+/*
+ * The broker's safe-custody account, which the instruction calls
+ * `csdAccount`. Named here for what it is, because the field it lands in is
+ * named for something else — see the note on PledgeRequest.
+ */
+const CUSTODY_ACCOUNT = (process.env.DSE_CSD_CUSTODY_ACCOUNT ?? "").trim();
 
-export const pledgingConfigured = INVESTOR_ACCOUNT.length > 0 && BROKER_CODE.length > 0;
+export const pledgingConfigured = INVESTOR_ACCOUNT.length > 0 && CUSTODY_ACCOUNT.length > 0;
 
 /**
  * Whether an instruction could actually be sent, as opposed to read.
@@ -54,7 +59,7 @@ export const pledgingConfigured = INVESTOR_ACCOUNT.length > 0 && BROKER_CODE.len
  */
 export async function canInstruct(): Promise<{ ok: boolean; reason: string | null }> {
   if (!pledgingConfigured) {
-    return { ok: false, reason: "no CSD account or broker code is configured" };
+    return { ok: false, reason: "no investor account or safe-custody account is configured" };
   }
   const { DSE_BPID } = await import("./dseCustody");
   if (!DSE_BPID) {
@@ -173,7 +178,7 @@ export async function instruct(args: {
       (security, action, quantity, isin, investor_account, broker_code,
        was_pledged, status, actor)
     values (${S}, ${args.action}, ${args.quantity}, ${sec.isin},
-            ${INVESTOR_ACCOUNT}, ${BROKER_CODE}, ${wasPledged}, 'sending',
+            ${INVESTOR_ACCOUNT}, ${CUSTODY_ACCOUNT}, ${wasPledged}, 'sending',
             ${args.actor ?? null})
     returning id::text`;
   const id = row.id;
@@ -183,7 +188,7 @@ export async function instruct(args: {
     securityDesc: sec.name,
     quantity: args.quantity,
     investorAccount: INVESTOR_ACCOUNT,
-    brokerCode: BROKER_CODE,
+    custodyAccount: CUSTODY_ACCOUNT,
   };
 
   let accepted;
@@ -386,7 +391,7 @@ export async function csdReconciliation(): Promise<{
       holdings = null;
     }
   } else {
-    whyUnreadable = "no CSD account or broker code is configured";
+    whyUnreadable = "no investor account or safe-custody account is configured";
   }
 
   const by = new Map((holdings ?? []).map((h) => [h.symbol, h]));

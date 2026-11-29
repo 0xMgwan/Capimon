@@ -711,28 +711,25 @@ export function pledgeQuantityFor(claimedShares: number): number {
  * The body both instructions take — a hold and a release are identical
  * except for the path.
  *
- * ## The field mapping is contested, and this is the dangerous part
+ * ## The field mapping, now settled
  *
- * The exchange's guide and the exchange's email say opposite things about
- * two of these fields.
+ * Two of these mean the opposite of what they read like, and their guide and
+ * their email said opposite things about which.
  *
- *   The guide (v1.0, November 2026) says `csdAccount` is the "investor's CSD
- *   (safe custody) account number", example 123456, and `brokerCode` is the
- *   "broker code of the pledgor", example BRK001.
+ *   The guide (v1.0) called `csdAccount` the "investor's CSD (safe custody)
+ *   account number", example 123456, and `brokerCode` the "broker code of
+ *   the pledgor", example BRK001.
  *
- *   Their email says the names are confusing and to use the opposite
- *   mapping: `csdAccount` is the broker's safe-custody account, example
- *   B21/C, and `brokerCode` is the investor's CDS account number.
+ *   Their email said the names were confusing and gave the reverse.
  *
- * Both readings are coherent and only one can be right. Getting it wrong
- * pledges against the wrong account, which is not a mistake that announces
- * itself. So the arguments here are named by *meaning* rather than by their
- * wire names, and the mapping to the wire happens in exactly one place
- * below — if DSE confirms the email's version, that is two lines, not a
- * hunt through the file.
+ * A working request from DSE settles it in the email's favour: `csdAccount`
+ * carried B21/C, which is a broker's safe-custody account, and `brokerCode`
+ * carried 769401, which is an account number. So the guide is wrong on this
+ * point, and it is the guide that a future reader will find first.
  *
- * The versioned document wins until a person says otherwise, because it is
- * the artefact they will point at later.
+ * The arguments below are therefore named for what they hold rather than for
+ * the field they land in, and the mapping happens in one place. If DSE ever
+ * corrects the guide instead, that is two lines.
  */
 export type PledgeRequest = {
   /** ISIN, not a ticker: the CSD identifies securities by TZ0000000001. */
@@ -741,10 +738,11 @@ export type PledgeRequest = {
   securityDesc: string;
   /** Whole shares. A fraction is refused rather than silently truncated. */
   quantity: number;
-  /** The investor whose holding is pledged. */
+  /** The investor whose holding is pledged — 769401. Sent as `brokerCode`. */
   investorAccount: string;
-  /** The pledgor's broker code. */
-  brokerCode: string;
+  /** The broker's safe-custody account the shares sit in — B21/C. Sent as
+      `csdAccount`. */
+  custodyAccount: string;
 };
 
 export type PledgeAccepted = {
@@ -815,8 +813,9 @@ async function instruct(
     securityIsin: req.securityIsin.trim().toUpperCase(),
     securityDesc: req.securityDesc,
     quantity: req.quantity,
-    brokerCode: req.brokerCode,
-    csdAccount: req.investorAccount,
+    /* Their names, which mean the opposite of what they read like. */
+    brokerCode: req.investorAccount,
+    csdAccount: req.custodyAccount,
     pledgeeBpid: DSE_BPID,
   });
 

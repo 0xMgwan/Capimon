@@ -665,6 +665,11 @@ export type SecurityHolding = {
   reservedBalance: number;
   pendingSale: number;
   pendingBuy: number;
+  /** Whose safe custody the holding sits under, as the CSD reports it. */
+  brokerName: string | null;
+  /** The session's price band. Present on the live rows; null if omitted. */
+  minPriceLimit: number | null;
+  maxPriceLimit: number | null;
 };
 
 type HoldingRow = Record<string, unknown>;
@@ -673,6 +678,32 @@ const num = (v: unknown): number => {
   const n = Number(v);
   return Number.isFinite(n) ? n : 0;
 };
+
+const maybeNum = (v: unknown): number | null => {
+  if (v === null || v === undefined || v === "") return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+};
+
+const str = (v: unknown): string | null => {
+  const t = typeof v === "string" ? v.trim() : "";
+  return t === "" ? null : t;
+};
+
+/**
+ * The ticker out of a holdings row.
+ *
+ * `securityId` is what UAT actually returns — "VODA", "TOL", "AFRIPRISE" —
+ * alongside an identical `securityName`. The other three names were written
+ * from the guide, where the holdings response is not given a field list, and
+ * none of them appear in a live row. They are kept because a bond or a
+ * different environment may well use them, but `securityId` leads: reading
+ * the wrong field here does not fail, it silently reports an account as
+ * holding nothing, which reads as every pledge having been released.
+ */
+const symbolOf = (r: HoldingRow): string =>
+  (str(r.securityId) ?? str(r.security) ?? str(r.securityCode)
+    ?? str(r.symbol) ?? str(r.securityName) ?? "").toUpperCase();
 
 /**
  * What the CSD says an account holds, by security.
@@ -690,15 +721,36 @@ export async function holdingsByCds(account: CdsAccount): Promise<SecurityHoldin
   );
 
   const rows = Array.isArray(data) ? data : (data?.holdings ?? []);
+  return parseHoldings(rows);
+}
+
+/**
+ * The mapping from their rows to ours, separated from the call so the field
+ * names can be tested against a captured UAT response rather than guessed.
+ */
+export function parseHoldings(rows: HoldingRow[]): SecurityHolding[] {
   return rows.map((r: HoldingRow) => ({
-    symbol: String(r.security ?? r.securityCode ?? r.symbol ?? "").toUpperCase(),
+    symbol: symbolOf(r),
     totalBalance: num(r.totalBalance),
     freeBalance: num(r.freeBalance),
     pledgedBalance: num(r.pledgedBalance),
     reservedBalance: num(r.reservedBalance),
     pendingSale: num(r.pendingSale),
     pendingBuy: num(r.pendingBuy),
-  })).filter((h: SecurityHolding) => h.symbol);
+    brokerName: str(r.brokerName),
+    minPriceLimit: maybeNum(r.minPriceLimit),
+    maxPriceLimit: maybeNum(r.maxPriceLimit),
+  }))
+    /*
+     * Shares only. The field exists because the same account can hold bonds,
+     * where the balances are nominal amounts rather than a share count —
+     * pledging 120 of those is not pledging 120 of anything we tokenise.
+     * Anything that is not SHARES is dropped rather than misread.
+     */
+    .filter((h: SecurityHolding, i: number) => {
+      const t = str(rows[i].balanceType);
+      return h.symbol !== "" && (t === null || t.toUpperCase() === "SHARES");
+    });
 }
 
 /** One security out of an account's holdings, or null if it holds none. */
@@ -772,15 +824,47 @@ export type PledgeAccepted = {
   /**
    * Whether the CSD itself accepted it, which their guide calls the final
    * confirmation — as distinct from the 2000, which is only the exchange
-   * saying it took the instruction. Null when absent, which their notes say
-   * to treat as unconfirmed rather than as a yes.
+   * saying it took the instruction. Null when the CSD said nothing either
+   * way, which their notes say to treat as unconfirmed rather than as a yes.
    */
   upstreamAccepted: boolean | null;
+  /** The CSD's own result code and message, where it gave one. */
+  upstreamCode: string | null;
+  upstreamMessage: string | null;
   tradeDate: string | null;
   settlementDate: string | null;
   /** Log it: their guide asks for it on every support conversation. */
   requestId: string | null;
 };
+
+/**
+ * The CSD's own verdict, out of an envelope the exchange has already called
+ * a success.
+ *
+ * Their guide documents `upstream.accepted`, a boolean. UAT sends no such
+ * field: on 30 Nov 2026 a hold came back `code: "2000", message: "Pledge
+ * instruction accepted"` at the exchange, carrying
+ * `upstream: { code: "6001", message: "Pledge balance upstream rejected
+ * (502)" }` — the CSD refusing it outright — and the holdings did not move.
+ *
+ * Reading only `accepted` leaves that as null, which is "no answer" and
+ * means the desk waits and polls for a lock that was refused a second after
+ * it was asked for. So a `code` is read as the answer when the boolean is
+ * absent: 2000 is a yes, anything else is a no. The boolean still wins where
+ * both are present, since it is the documented field.
+ */
+export function upstreamVerdict(
+  upstream: Record<string, unknown> | null,
+): { accepted: boolean | null; code: string | null; message: string | null } {
+  const code = typeof upstream?.code === "string" || typeof upstream?.code === "number"
+    ? String(upstream.code).trim() : null;
+  const message = typeof upstream?.message === "string" && upstream.message.trim()
+    ? upstream.message.trim() : null;
+  const accepted = typeof upstream?.accepted === "boolean"
+    ? upstream.accepted
+    : code ? code === "2000" : null;
+  return { accepted, code: code || null, message };
+}
 
 const PLEDGE_PATH = {
   hold: "/stakeholder/api/v1/pledge-instructions/balance",
@@ -840,14 +924,16 @@ async function instruct(
     pledgeeBpid: DSE_BPID,
   });
 
-  const upstream = (data?.upstream ?? null) as { accepted?: unknown } | null;
-  const str = (k: string) => (typeof data?.[k] === "string" ? data[k] as string : null);
+  const verdict = upstreamVerdict((data?.upstream ?? null) as Record<string, unknown> | null);
+  const field = (k: string) => (typeof data?.[k] === "string" ? data[k] as string : null);
 
   return {
-    action: str("action") ?? (kind === "hold" ? "BALANCE" : "RELEASE"),
-    upstreamAccepted: typeof upstream?.accepted === "boolean" ? upstream.accepted : null,
-    tradeDate: str("tradeDate"),
-    settlementDate: str("settlementDate"),
+    action: field("action") ?? (kind === "hold" ? "BALANCE" : "RELEASE"),
+    upstreamAccepted: verdict.accepted,
+    upstreamCode: verdict.code,
+    upstreamMessage: verdict.message,
+    tradeDate: field("tradeDate"),
+    settlementDate: field("settlementDate"),
     requestId,
   };
 }

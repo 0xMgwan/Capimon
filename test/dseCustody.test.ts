@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  cdsAccount, pledgeQuantityFor, DseCustodyError,
+  cdsAccount, pledgeQuantityFor, DseCustodyError, upstreamVerdict,
 } from "../src/lib/dseCustody";
 
 /**
@@ -60,4 +60,51 @@ test("a whole quantity is not rounded up to the next share", () => {
 test("holding nothing pledges nothing", () => {
   assert.equal(pledgeQuantityFor(0), 0);
   assert.equal(pledgeQuantityFor(-5), 0);
+});
+
+// ── the CSD's verdict inside the exchange's success ─────────────────────
+
+test("the UAT envelope's upstream rejection is read as a refusal", () => {
+  /* Captured 30 Nov 2026: the exchange returned code 2000, "Pledge
+     instruction accepted", carrying this. The holdings did not move. Read as
+     a null — no `accepted` field — the desk polls for a lock that was
+     refused while the request was still open. */
+  const v = upstreamVerdict({
+    code: "6001",
+    message: "Pledge balance upstream rejected (502)",
+    timestamp: "2026-11-30T12:13:23.472320737Z",
+  });
+  assert.equal(v.accepted, false);
+  assert.equal(v.code, "6001");
+  assert.match(v.message!, /rejected \(502\)/);
+});
+
+test("an upstream 2000 is the CSD's yes", () => {
+  assert.equal(upstreamVerdict({ code: "2000", message: "ok" }).accepted, true);
+});
+
+test("the documented boolean wins over a code", () => {
+  /* Their guide documents `accepted`. If a future response sends both, the
+     documented field is the one they stand behind. */
+  assert.equal(upstreamVerdict({ accepted: false, code: "2000" }).accepted, false);
+  assert.equal(upstreamVerdict({ accepted: true, code: "6001" }).accepted, true);
+});
+
+test("no upstream at all is null, never a yes", () => {
+  assert.equal(upstreamVerdict(null).accepted, null);
+  assert.equal(upstreamVerdict({}).accepted, null);
+  assert.equal(upstreamVerdict({ message: "processing" }).accepted, null);
+});
+
+test("a numeric code is read like a string one", () => {
+  /* Their codes arrive as strings today; the exchange layer sends some as
+     numbers. A 6001 that arrived unquoted must not fall through to null. */
+  assert.equal(upstreamVerdict({ code: 6001 }).accepted, false);
+  assert.equal(upstreamVerdict({ code: 2000 }).accepted, true);
+});
+
+test("a blank message is null rather than an empty sentence", () => {
+  /* So the reason reads "did not accept the instruction" and not
+     "did not accept the instruction: ". */
+  assert.equal(upstreamVerdict({ code: "6001", message: "   " }).message, null);
 });

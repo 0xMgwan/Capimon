@@ -1040,6 +1040,21 @@ export async function migrate() {
        * order wrong aborts the whole migration and leaves the column missing.
        */
       const lateColumns: Record<string, string[]> = {
+        pledge_instructions: [
+          /*
+           * The CSD's own result code and words.
+           *
+           * Their guide documents `upstream.accepted`, a boolean, and UAT
+           * sends no such field. What it sends is a code and a sentence —
+           * `6001`, "Pledge balance upstream rejected (502)" — inside an
+           * envelope the exchange has already marked 2000, "accepted".
+           * Without these two the row records a refusal as "the CSD did not
+           * say", and a desk told that waits for a lock that was refused
+           * while the request was still open.
+           */
+          "upstream_code text",
+          "upstream_message text",
+        ],
         orders: [
           /*
            * What a shilling buy converted, written the moment it converted.

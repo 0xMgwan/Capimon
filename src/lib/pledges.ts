@@ -94,9 +94,21 @@ export function outcomeOf(args: {
   upstreamAccepted: boolean | null;
   movedBy: number;
   quantity: number;
+  /** The CSD's own words, where it gave any. Shown to the desk verbatim. */
+  upstreamMessage?: string | null;
 }): { status: PledgeStatus; reason: string | null } {
   if (args.upstreamAccepted === false) {
-    return { status: "failed", reason: "the CSD did not accept the instruction" };
+    /* Their message where there is one. "Pledge balance upstream rejected
+       (502)" tells the desk to wait for the CSD to come back up; "the CSD
+       did not accept the instruction" tells them to go looking for a fault
+       of ours that isn't there. */
+    const said = args.upstreamMessage?.trim();
+    return {
+      status: "failed",
+      reason: said
+        ? `the CSD did not accept the instruction: ${said}`
+        : "the CSD did not accept the instruction",
+    };
   }
   if (args.movedBy >= args.quantity) {
     return { status: "confirmed", reason: null };
@@ -211,6 +223,8 @@ export async function instruct(args: {
     update capx.pledge_instructions
        set status = 'accepted', request_id = ${accepted.requestId},
            upstream_accepted = ${accepted.upstreamAccepted},
+           upstream_code = ${accepted.upstreamCode},
+           upstream_message = ${accepted.upstreamMessage},
            trade_date = ${accepted.tradeDate}, settlement_date = ${accepted.settlementDate}
      where id = ${id}::uuid`;
 
@@ -231,10 +245,11 @@ export async function confirm(id: string): Promise<PledgeRow> {
   const [row] = await sql<{
     security: string; action: PledgeAction; quantity: string;
     was_pledged: string | null; upstream_accepted: boolean | null;
+    upstream_message: string | null;
     investor_account: string;
   }[]>`
     select security, action, quantity::float8::text, was_pledged::float8::text,
-           upstream_accepted, investor_account
+           upstream_accepted, upstream_message, investor_account
       from capx.pledge_instructions where id = ${id}::uuid`;
   if (!row) throw new Error("No such instruction.");
 
@@ -253,6 +268,7 @@ export async function confirm(id: string): Promise<PledgeRow> {
 
   const { status, reason } = outcomeOf({
     upstreamAccepted: row.upstream_accepted, movedBy, quantity,
+    upstreamMessage: row.upstream_message,
   });
 
   await sql`

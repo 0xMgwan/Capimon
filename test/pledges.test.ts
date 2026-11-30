@@ -69,3 +69,33 @@ test("a backwards move never counts as progress", () => {
      pledged balance fell arrives here negative and must not pass. */
   assert.equal(o(true, -100).status, "unconfirmed");
 });
+
+// ── what the CSD itself said ────────────────────────────────────────────
+
+test("a refusal carries the CSD's own words through", () => {
+  /* "Pledge balance upstream rejected (502)" tells the desk to wait for the
+     CSD to come back. "the CSD did not accept the instruction" sends them
+     looking for a fault of ours. */
+  const r = outcomeOf({
+    upstreamAccepted: false, movedBy: 0, quantity: 1,
+    upstreamMessage: "Pledge balance upstream rejected (502)",
+  });
+  assert.equal(r.status, "failed");
+  assert.match(r.reason!, /upstream rejected \(502\)/);
+});
+
+test("a refusal with no message still reads as a refusal", () => {
+  const r = outcomeOf({ upstreamAccepted: false, movedBy: 0, quantity: 1, upstreamMessage: null });
+  assert.equal(r.status, "failed");
+  assert.match(r.reason!, /did not accept/);
+  assert.doesNotMatch(r.reason!, /:/);
+});
+
+test("a message is ignored once the holdings have moved", () => {
+  /* The holdings are the evidence. A stale message must not turn an applied
+     lock into a failure. */
+  assert.equal(
+    outcomeOf({ upstreamAccepted: true, movedBy: 1, quantity: 1, upstreamMessage: "whatever" }).status,
+    "confirmed",
+  );
+});

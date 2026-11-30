@@ -373,16 +373,28 @@ async function requestToken(): Promise<Token> {
         .filter((v): v is string => typeof v === "string" && v.length > 0);
       if (Array.isArray(body.errors)) named.push(...body.errors.map(String));
 
-      /* The response, never the request: the request holds the password.
-         Truncated for the screen; the whole of it goes to the log. */
-      const snippet = text.trim().replace(/\s+/g, " ").slice(0, 200);
+      /*
+       * An HTML error page is summarised, not quoted.
+       *
+       * A gateway answers in HTML, and four attempts against a dead one put
+       * four copies of an nginx 502 page on the desk — several hundred
+       * characters of markup saying one thing. The title is the one thing
+       * in it worth reading.
+       */
+      const raw = text.trim();
+      const isHtml = (res.headers.get("content-type") ?? "").includes("html")
+        || raw.startsWith("<");
+      const title = raw.match(/<title>([^<]{1,120})<\/title>/i)?.[1]?.trim();
+      const snippet = isHtml
+        ? `${title ?? "an HTML error page"} — from a gateway, not the API`
+        : raw.replace(/\s+/g, " ").slice(0, 200);
       console.error(`CSD token attempt [${attempt.label}] -> HTTP ${res.status}`,
         { contentType: res.headers.get("content-type"), body: text.slice(0, 2000) });
 
       const detail = named.length
         ? named.join(": ")
         : snippet
-          ? `the body was ${JSON.stringify(snippet)}`
+          ? (isHtml ? snippet : `the body was ${JSON.stringify(snippet)}`)
           : `the response was empty (content-type ${res.headers.get("content-type") ?? "none"})`;
 
       tried.push(`${attempt.label} → ${res.status} ${detail}`);
@@ -464,10 +476,19 @@ async function requestToken(): Promise<Token> {
   }
 
   if (last) {
-    /* Rebuilt once all attempts are in, so the message lists every shape
-       tried rather than whichever happened to be last. */
+    /*
+     * Every shape failing the same way is one fact, not four.
+     *
+     * Listing them individually was right while they failed differently —
+     * that difference is what identified the gateway. Once they agree,
+     * repeating it four times buries the answer in its own evidence.
+     */
+    const outcomes = new Set(tried.map((t) => t.replace(/^[^→]*→\s*/, "")));
+    const summary = outcomes.size === 1
+      ? `every shape tried returned ${[...outcomes][0]}`
+      : `Tried: ${tried.join(" · ")}`;
     throw new DseCustodyError(last.code,
-      `The exchange returned no usable token. Tried: ${tried.join(" · ")}`, last.status);
+      `The exchange returned no usable token — ${summary}.`, last.status);
   }
   throw new DseCustodyError("auth_failed", "The token request failed.", 502);
 }

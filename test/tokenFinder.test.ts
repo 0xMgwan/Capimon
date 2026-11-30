@@ -86,3 +86,51 @@ test("nothing found means nothing, not zero", () => {
   assert.equal(findExpiry({ code: "2000" }), null);
   assert.equal(findExpiry({ expires_in: 0 }), null);
 });
+
+/*
+ * The message a dead gateway produces.
+ *
+ * Not a unit of dseCustody — the logic lives inside a fetch loop — so this
+ * pins the two transformations that keep it readable, as the regexes they
+ * are. A gateway failure is the most likely thing a desk ever sees from
+ * this client, and it arrived as four copies of an nginx error page.
+ */
+const NGINX_502 = '<html>\r\n<head><title>502 Bad Gateway</title></head>\r\n'
+  + '<body>\r\n<center><h1>502 Bad Gateway</h1></center>\r\n'
+  + '<hr><center>nginx/1.24.0 (Ubuntu)</center>\r\n</body>\r\n</html>\r\n';
+
+test("an HTML error page is reduced to its title", () => {
+  const title = NGINX_502.match(/<title>([^<]{1,120})<\/title>/i)?.[1]?.trim();
+  assert.equal(title, "502 Bad Gateway");
+});
+
+test("a body with no title still reads as HTML rather than as markup", () => {
+  const page = "<html><body><h1>Service Unavailable</h1></body></html>";
+  assert.equal(page.match(/<title>([^<]{1,120})<\/title>/i), null);
+  assert.ok(page.trim().startsWith("<"), "detected by its first character");
+});
+
+test("four identical outcomes collapse to one", () => {
+  const tried = [
+    "JSON body, Basic auth → 502 502 Bad Gateway",
+    "form body, Basic auth → 502 502 Bad Gateway",
+    "form body, credentials in body → 502 502 Bad Gateway",
+    "JSON body, their own field names → 502 502 Bad Gateway",
+  ];
+  const outcomes = new Set(tried.map((t) => t.replace(/^[^→]*→\s*/, "")));
+  assert.equal(outcomes.size, 1);
+  assert.equal([...outcomes][0], "502 502 Bad Gateway");
+});
+
+test("outcomes that differ are still listed separately", () => {
+  /* The case that identified the gateway: three 4000s and one 5000.
+     Collapsing those would have hidden the finding. */
+  const tried = [
+    "JSON body, Basic auth → 400 4000: Invalid request",
+    "form body, Basic auth → 400 4000: Invalid request",
+    "form body, credentials in body → 400 4000: Invalid request",
+    "JSON body, their own field names → 5000 An unexpected error occurred",
+  ];
+  const outcomes = new Set(tried.map((t) => t.replace(/^[^→]*→\s*/, "")));
+  assert.equal(outcomes.size, 2);
+});

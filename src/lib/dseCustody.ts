@@ -795,14 +795,33 @@ export function pledgeQuantityFor(claimedShares: number): number {
  *
  *   Their email said the names were confusing and gave the reverse.
  *
- * A working request from DSE settles it in the email's favour: `csdAccount`
+ * A working request from DSE settled it in the email's favour: `csdAccount`
  * carried B21/C, which is a broker's safe-custody account, and `brokerCode`
  * carried 769401, which is an account number. So the guide is wrong on this
  * point, and it is the guide that a future reader will find first.
  *
+ * The first accepted hold then explained *why*. On 5 Dec 2026 we sent
+ * `brokerCode: "769401", csdAccount: "B21/C"` and the CSD echoed back, in
+ * its own reply nested inside theirs:
+ *
+ *     "broker_code" : "B21/C",
+ *     "csd_account" : "769401",
+ *
+ * The exchange swaps the two before forwarding. So the CSD's names are the
+ * intuitive ones, and agree with `holdings/by-cds` — which takes 769401 as
+ * `cdsAccount` and echoes `"csdAccount":"769401"` — while the exchange's
+ * REST layer has them crossed. Both halves of the contradiction were true
+ * of their own layer, which is why the guide and the email could not be
+ * reconciled by reading.
+ *
+ * The practical consequence: do not "fix" this mapping to match either the
+ * guide or the holdings endpoint. It is correct precisely because it looks
+ * wrong, and `parseCsdReply` asserts nothing about it — the only check that
+ * a pledge landed is the pledged balance moving.
+ *
  * The arguments below are therefore named for what they hold rather than for
  * the field they land in, and the mapping happens in one place. If DSE ever
- * corrects the guide instead, that is two lines.
+ * corrects the swap, that is two lines.
  */
 export type PledgeRequest = {
   /** ISIN, not a ticker: the CSD identifies securities by TZ0000000001. */
@@ -831,6 +850,12 @@ export type PledgeAccepted = {
   /** The CSD's own result code and message, where it gave one. */
   upstreamCode: string | null;
   upstreamMessage: string | null;
+  /**
+   * The CSD's own reply, parsed out of the JSON string nested in theirs.
+   * `csd.transactionId` is what to quote to DSE about one instruction, and
+   * `csd.status` is "SENT" — queued, not applied.
+   */
+  csd: CsdReply;
   tradeDate: string | null;
   settlementDate: string | null;
   /** Log it: their guide asks for it on every support conversation. */
@@ -853,6 +878,74 @@ export type PledgeAccepted = {
  * absent: 2000 is a yes, anything else is a no. The boolean still wins where
  * both are present, since it is the documented field.
  */
+/**
+ * The CSD's own reply, which arrives as a JSON string inside their JSON.
+ *
+ * `data.upstream.upstream` is a string, CRLFs and all, holding the CSD's
+ * whole response. Captured 5 Dec 2026 from the first accepted hold:
+ *
+ *     { "error": false, "success": true, "statusCode": "600",
+ *       "message": "Pledge balance instruction sent successfully",
+ *       "data": { "transaction_id": "20261205153920791GIO",
+ *                 "processing_id": "1688169", "status": "SENT",
+ *                 "queue_name": "securities_settlement_queue", ... } }
+ *
+ * Worth parsing for two reasons. The ids are the CSD's own references and
+ * the only handle for asking DSE about one instruction — the exchange's
+ * requestId identifies our call to the exchange, not the thing queued
+ * behind it. And `status` is "SENT", not applied: the instruction is on a
+ * settlement queue, so an accepted hold is a promise rather than a lock,
+ * which is the whole reason confirmation reads the holdings.
+ *
+ * Returns nulls rather than throwing on anything unexpected. A reference we
+ * failed to parse is worth less than a pledge we refused to record.
+ */
+export type CsdReply = {
+  statusCode: string | null;
+  message: string | null;
+  /** SENT, and whatever else their queue reports once we have seen it. */
+  status: string | null;
+  transactionId: string | null;
+  processingId: string | null;
+  queueName: string | null;
+  /** Their own error text, which is null on the accepted path. */
+  errorMessage: string | null;
+};
+
+export function parseCsdReply(raw: unknown): CsdReply {
+  const empty: CsdReply = {
+    statusCode: null, message: null, status: null,
+    transactionId: null, processingId: null, queueName: null, errorMessage: null,
+  };
+
+  let o: Record<string, unknown>;
+  if (raw && typeof raw === "object") {
+    o = raw as Record<string, unknown>;
+  } else if (typeof raw === "string" && raw.trim()) {
+    try { o = JSON.parse(raw) as Record<string, unknown>; } catch { return empty; }
+    if (!o || typeof o !== "object") return empty;
+  } else {
+    return empty;
+  }
+
+  const d = (o.data && typeof o.data === "object" ? o.data : {}) as Record<string, unknown>;
+  const text = (v: unknown): string | null => {
+    if (typeof v === "number") return String(v);
+    const t = typeof v === "string" ? v.trim() : "";
+    return t === "" ? null : t;
+  };
+
+  return {
+    statusCode: text(o.statusCode),
+    message: text(o.message),
+    status: text(d.status),
+    transactionId: text(d.transaction_id),
+    processingId: text(d.processing_id),
+    queueName: text(d.queue_name),
+    errorMessage: text(d.error_message),
+  };
+}
+
 export function upstreamVerdict(
   upstream: Record<string, unknown> | null,
 ): { accepted: boolean | null; code: string | null; message: string | null } {
@@ -924,14 +1017,23 @@ async function instruct(
     pledgeeBpid: DSE_BPID,
   });
 
-  const verdict = upstreamVerdict((data?.upstream ?? null) as Record<string, unknown> | null);
+  const upstream = (data?.upstream ?? null) as Record<string, unknown> | null;
+  const verdict = upstreamVerdict(upstream);
+  /* Their own reply is nested one level deeper, as a string. On the rejected
+     path there is no such field and this is all nulls. */
+  const csd = parseCsdReply(upstream?.upstream);
   const field = (k: string) => (typeof data?.[k] === "string" ? data[k] as string : null);
 
   return {
     action: field("action") ?? (kind === "hold" ? "BALANCE" : "RELEASE"),
     upstreamAccepted: verdict.accepted,
-    upstreamCode: verdict.code,
-    upstreamMessage: verdict.message,
+    upstreamCode: verdict.code ?? csd.statusCode,
+    /* Their outer message on a refusal, the CSD's own on the accepted path:
+       "Pledge balance instruction sent successfully" is more use to a desk
+       than the exchange's "Pledge instruction accepted", which is true of
+       every call that reaches them. */
+    upstreamMessage: verdict.message ?? csd.message,
+    csd,
     tradeDate: field("tradeDate"),
     settlementDate: field("settlementDate"),
     requestId,

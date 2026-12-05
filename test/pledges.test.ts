@@ -99,3 +99,45 @@ test("a message is ignored once the holdings have moved", () => {
     "confirmed",
   );
 });
+
+test("queued reads as queued, not as a stalled pledge", () => {
+  /* An accepted hold is SENT on securities_settlement_queue and the balance
+     moves later. "the holdings have not moved" reads as a fault and gets
+     escalated; "queued at the CSD" gets waited on, which is correct. */
+  const r = outcomeOf({
+    upstreamAccepted: true, movedBy: 0, quantity: 2,
+    upstreamMessage: "Pledge balance instruction sent successfully",
+    csdStatus: "SENT",
+  });
+  assert.equal(r.status, "unconfirmed");
+  assert.match(r.reason!, /queued at the CSD/);
+});
+
+test("a queued instruction that has partly moved reports the shortfall", () => {
+  /* Once the balance starts moving, the number is the more useful fact. */
+  const r = outcomeOf({ upstreamAccepted: true, movedBy: 1, quantity: 2, csdStatus: "SENT" });
+  assert.match(r.reason!, /1 of 2/);
+});
+
+test("SENT never turns an applied lock into a wait", () => {
+  assert.equal(
+    outcomeOf({ upstreamAccepted: true, movedBy: 2, quantity: 2, csdStatus: "SENT" }).status,
+    "confirmed",
+  );
+});
+
+test("SENT does not soften a refusal", () => {
+  /* Belt and braces: a refusal ends it before the queue branch is reached. */
+  assert.equal(
+    outcomeOf({ upstreamAccepted: false, movedBy: 0, quantity: 2, csdStatus: "SENT" }).status,
+    "failed",
+  );
+});
+
+test("an unknown CSD status falls back to the plain shortfall", () => {
+  /* Their full status list is still outstanding. Anything we do not know is
+     not asserted to mean queued. */
+  const r = outcomeOf({ upstreamAccepted: true, movedBy: 0, quantity: 2, csdStatus: "REJECTED_LATER" });
+  assert.doesNotMatch(r.reason!, /queued/);
+  assert.match(r.reason!, /0 of 2/);
+});

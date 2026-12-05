@@ -1054,6 +1054,18 @@ export async function migrate() {
            */
           "upstream_code text",
           "upstream_message text",
+          /*
+           * The CSD's own references, out of its reply nested inside the
+           * exchange's. The exchange's request_id identifies our call to
+           * the exchange; these identify the instruction queued behind it,
+           * and are what DSE support can actually look up. Without them a
+           * pledge that sits on their settlement queue for a day is a thing
+           * we can describe but not name.
+           */
+          "csd_transaction_id text",
+          "csd_processing_id text",
+          /* SENT when queued. Not a lock: see confirm(). */
+          "csd_status text",
         ],
         orders: [
           /*

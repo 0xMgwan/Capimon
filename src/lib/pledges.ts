@@ -96,6 +96,8 @@ export function outcomeOf(args: {
   quantity: number;
   /** The CSD's own words, where it gave any. Shown to the desk verbatim. */
   upstreamMessage?: string | null;
+  /** The CSD's own status. "SENT" means queued, which is not yet a lock. */
+  csdStatus?: string | null;
 }): { status: PledgeStatus; reason: string | null } {
   if (args.upstreamAccepted === false) {
     /* Their message where there is one. "Pledge balance upstream rejected
@@ -113,11 +115,22 @@ export function outcomeOf(args: {
   if (args.movedBy >= args.quantity) {
     return { status: "confirmed", reason: null };
   }
+  /*
+   * Queued is the ordinary case, and saying so is the whole value of this
+   * branch. An accepted hold comes back `status: "SENT"` on
+   * securities_settlement_queue — the first one we placed sat there for
+   * minutes, not seconds. A desk told only "the holdings have not moved"
+   * reads a working pledge as a broken one and escalates; told "queued at
+   * the CSD", it waits, which is correct.
+   */
+  const queued = (args.csdStatus ?? "").trim().toUpperCase() === "SENT";
   return {
     status: "unconfirmed",
     reason: args.upstreamAccepted === null
       ? "the CSD did not say whether it accepted, and the holdings have not moved"
-      : `the CSD accepted it and the holdings have moved by ${args.movedBy} of ${args.quantity}`,
+      : queued && args.movedBy <= 0
+        ? "queued at the CSD and not applied yet — the pledged balance has not moved"
+        : `the CSD accepted it and the holdings have moved by ${args.movedBy} of ${args.quantity}`,
   };
 }
 
@@ -225,6 +238,9 @@ export async function instruct(args: {
            upstream_accepted = ${accepted.upstreamAccepted},
            upstream_code = ${accepted.upstreamCode},
            upstream_message = ${accepted.upstreamMessage},
+           csd_transaction_id = ${accepted.csd.transactionId},
+           csd_processing_id = ${accepted.csd.processingId},
+           csd_status = ${accepted.csd.status},
            trade_date = ${accepted.tradeDate}, settlement_date = ${accepted.settlementDate}
      where id = ${id}::uuid`;
 
@@ -245,11 +261,11 @@ export async function confirm(id: string): Promise<PledgeRow> {
   const [row] = await sql<{
     security: string; action: PledgeAction; quantity: string;
     was_pledged: string | null; upstream_accepted: boolean | null;
-    upstream_message: string | null;
+    upstream_message: string | null; csd_status: string | null;
     investor_account: string;
   }[]>`
     select security, action, quantity::float8::text, was_pledged::float8::text,
-           upstream_accepted, upstream_message, investor_account
+           upstream_accepted, upstream_message, csd_status, investor_account
       from capx.pledge_instructions where id = ${id}::uuid`;
   if (!row) throw new Error("No such instruction.");
 
@@ -268,7 +284,7 @@ export async function confirm(id: string): Promise<PledgeRow> {
 
   const { status, reason } = outcomeOf({
     upstreamAccepted: row.upstream_accepted, movedBy, quantity,
-    upstreamMessage: row.upstream_message,
+    upstreamMessage: row.upstream_message, csdStatus: row.csd_status,
   });
 
   await sql`

@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  cdsAccount, pledgeQuantityFor, DseCustodyError, upstreamVerdict,
+  cdsAccount, pledgeQuantityFor, DseCustodyError, upstreamVerdict, parseCsdReply,
 } from "../src/lib/dseCustody";
 
 /**
@@ -107,4 +107,98 @@ test("a blank message is null rather than an empty sentence", () => {
   /* So the reason reads "did not accept the instruction" and not
      "did not accept the instruction: ". */
   assert.equal(upstreamVerdict({ code: "6001", message: "   " }).message, null);
+});
+
+// ── the CSD's reply, nested as a string inside theirs ───────────────────
+
+/* Captured verbatim from the first accepted hold, 5 Dec 2026. CRLFs and the
+   string-in-JSON are theirs, not a transcription artefact. */
+const ACCEPTED_UPSTREAM = {
+  action: "BALANCE",
+  accepted: true,
+  upstream: "{\r\n  \"error\" : false,\r\n  \"success\" : true,\r\n  \"statusCode\" : \"600\",\r\n"
+    + "  \"message\" : \"Pledge balance instruction sent successfully\",\r\n"
+    + "  \"timestamp\" : \"2026-12-05T15:39:22.175Z\",\r\n  \"data\" : {\r\n"
+    + "    \"success\" : true,\r\n    \"transaction_id\" : \"20261205153920791GIO\",\r\n"
+    + "    \"processing_id\" : \"1688169\",\r\n    \"security_isin\" : \"TZ1996102715\",\r\n"
+    + "    \"security_desc\" : \"VODA\",\r\n    \"quantity\" : 2,\r\n"
+    + "    \"broker_code\" : \"B21/C\",\r\n    \"csd_account\" : \"769401\",\r\n"
+    + "    \"pledgee_bpid\" : \"914877\",\r\n    \"operation_type\" : \"BALANCE\",\r\n"
+    + "    \"status\" : \"SENT\",\r\n    \"queue_name\" : \"securities_settlement_queue\",\r\n"
+    + "    \"processed_at\" : \"2026-12-05T15:39:22.1753497\",\r\n    \"error_message\" : null\r\n  }\r\n}",
+};
+
+test("the CSD's references are read out of the nested string", () => {
+  /* The exchange's requestId names our call to the exchange. These name the
+     instruction queued behind it, and are the only thing DSE can look up. */
+  const r = parseCsdReply(ACCEPTED_UPSTREAM.upstream);
+  assert.equal(r.transactionId, "20261205153920791GIO");
+  assert.equal(r.processingId, "1688169");
+  assert.equal(r.statusCode, "600");
+  assert.equal(r.queueName, "securities_settlement_queue");
+  assert.equal(r.errorMessage, null);
+});
+
+test("an accepted hold reports SENT, which is queued and not a lock", () => {
+  /* The distinction the whole confirmation design rests on. The first hold
+     we placed sat on this queue for minutes with the pledged balance at 0. */
+  assert.equal(parseCsdReply(ACCEPTED_UPSTREAM.upstream).status, "SENT");
+});
+
+test("the accepted envelope still verdicts true", () => {
+  /* `accepted` is present on this path, so it leads; the 600 is the CSD's
+     own code and is not a 2000, which the code branch would read as a no. */
+  assert.equal(upstreamVerdict(ACCEPTED_UPSTREAM).accepted, true);
+});
+
+test("the CSD's message beats the exchange's on the accepted path", () => {
+  /* "Pledge instruction accepted" is true of every call that reaches them.
+     "Pledge balance instruction sent successfully" says what happened. */
+  const r = parseCsdReply(ACCEPTED_UPSTREAM.upstream);
+  assert.match(r.message!, /sent successfully/);
+});
+
+test("unparseable, absent and non-JSON replies are nulls, never a throw", () => {
+  /* A reference we failed to parse is worth less than a pledge we refused
+     to record. */
+  for (const bad of [undefined, null, "", "   ", "not json", "[1,2]", 42, {}]) {
+    const r = parseCsdReply(bad);
+    assert.equal(r.transactionId, null);
+    assert.equal(r.status, null);
+  }
+});
+
+test("an already-parsed object is accepted as well as a string", () => {
+  /* Should the exchange ever stop double-encoding, this keeps working. */
+  const r = parseCsdReply(JSON.parse(ACCEPTED_UPSTREAM.upstream));
+  assert.equal(r.transactionId, "20261205153920791GIO");
+});
+
+test("a numeric processing_id is still a reference", () => {
+  /* It arrives quoted today. Unquoted it must not vanish. */
+  const r = parseCsdReply({ statusCode: 600, data: { processing_id: 1688169, status: "SENT" } });
+  assert.equal(r.processingId, "1688169");
+  assert.equal(r.statusCode, "600");
+});
+
+test("the rejected path has no nested reply and that is not an error", () => {
+  /* 30 Nov: upstream was { code, message, timestamp } with no `upstream`. */
+  const rejected = { code: "6001", message: "Pledge balance upstream rejected (502)" };
+  assert.equal(upstreamVerdict(rejected).accepted, false);
+  assert.equal(parseCsdReply((rejected as Record<string, unknown>).upstream).status, null);
+});
+
+test("the accounts arrive at the CSD swapped, and we do not correct for it", () => {
+  /*
+   * We send brokerCode 769401 / csdAccount B21/C; the CSD echoes
+   * broker_code B21/C / csd_account 769401. The exchange swaps them, which
+   * is why the guide and the email could not be reconciled by reading.
+   *
+   * This test exists to stop someone "fixing" the mapping to match either
+   * the guide or holdings/by-cds. If it ever fails because DSE straightened
+   * their own layer, the two lines in instruct() are what change.
+   */
+  const d = JSON.parse(ACCEPTED_UPSTREAM.upstream).data;
+  assert.equal(d.broker_code, "B21/C");
+  assert.equal(d.csd_account, "769401");
 });

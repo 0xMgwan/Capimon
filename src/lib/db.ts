@@ -1066,6 +1066,19 @@ export async function migrate() {
           "csd_processing_id text",
           /* SENT when queued. Not a lock: see confirm(). */
           "csd_status text",
+          /*
+           * The other two balances as they stood before the instruction.
+           *
+           * was_pledged alone assumed a pledge shows up as a flag inside the
+           * investor's account. The first applied pledge did not behave that
+           * way: on 5 Dec 2026 a hold for 2 VODA left pledgedBalance at 0 and
+           * took totalBalance from 18 to 16. Whatever the right reading, a
+           * single before-figure cannot tell "it locked, somewhere we are not
+           * looking" apart from "nothing happened", and that distinction is
+           * what stands between a token and an unbacked one.
+           */
+          "was_total numeric(38,6)",
+          "was_free numeric(38,6)",
         ],
         orders: [
           /*

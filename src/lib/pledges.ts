@@ -94,10 +94,18 @@ export function outcomeOf(args: {
   upstreamAccepted: boolean | null;
   movedBy: number;
   quantity: number;
+  /** A release moves shares the other way, so the shares-left check is off. */
+  action?: PledgeAction;
   /** The CSD's own words, where it gave any. Shown to the desk verbatim. */
   upstreamMessage?: string | null;
   /** The CSD's own status. "SENT" means queued, which is not yet a lock. */
   csdStatus?: string | null;
+  /**
+   * How far the total and free balances fell, where we know. Positive is a
+   * fall. Null means we have no before-figure, which is not zero.
+   */
+  totalFellBy?: number | null;
+  freeFellBy?: number | null;
 }): { status: PledgeStatus; reason: string | null } {
   if (args.upstreamAccepted === false) {
     /* Their message where there is one. "Pledge balance upstream rejected
@@ -124,6 +132,36 @@ export function outcomeOf(args: {
    * the CSD", it waits, which is correct.
    */
   const queued = (args.csdStatus ?? "").trim().toUpperCase() === "SENT";
+
+  /*
+   * The shares left the account instead of being flagged inside it.
+   *
+   * On 5 Dec 2026 a hold for 2 VODA left pledgedBalance at 0 and took
+   * totalBalance from 18 to 16 — the exact quantity, the exact security.
+   * That is consistent with the CSD moving pledged shares to the pledgee
+   * rather than marking them in place, which would mean we have been
+   * watching the wrong number.
+   *
+   * It is NOT treated as confirmation. A settling sale also takes shares
+   * out of the account, and a pledge is only worth tokenising if the shares
+   * went somewhere that answers to us. Confirming on this would mint
+   * against a sale. So it stays unconfirmed and says plainly what happened,
+   * which is a question for a person and for DSE, not for this function.
+   */
+  const leftTheAccount = args.action !== "release"
+    && args.movedBy <= 0
+    && args.totalFellBy !== null && args.totalFellBy !== undefined
+    && args.totalFellBy >= args.quantity;
+
+  if (leftTheAccount) {
+    return {
+      status: "unconfirmed",
+      reason: `the pledged balance did not move, but ${args.totalFellBy} `
+        + `left the account against a pledge of ${args.quantity} — `
+        + `check with DSE where the shares went before issuing against this`,
+    };
+  }
+
   return {
     status: "unconfirmed",
     reason: args.upstreamAccepted === null
@@ -192,18 +230,23 @@ export async function instruct(args: {
   } = await import("./dseCustody");
   const account = cdsAccount(INVESTOR_ACCOUNT);
 
-  /* What is locked before we ask for anything. */
+  /* Everything the CSD says about this security before we ask for anything.
+     All three, because which of them a pledge moves is exactly what is in
+     question — see the note on was_total in db.ts. */
   const before = await holdingOf(account, S).catch(() => null);
   const wasPledged = before?.pledgedBalance ?? 0;
+  const wasTotal = before?.totalBalance ?? null;
+  const wasFree = before?.freeBalance ?? null;
 
   /* The row goes in before the instruction leaves, so a timeout leaves
      evidence rather than silence. */
   const [row] = await sql<{ id: string }[]>`
     insert into capx.pledge_instructions
       (security, action, quantity, isin, investor_account, broker_code,
-       was_pledged, status, actor)
+       was_pledged, was_total, was_free, status, actor)
     values (${S}, ${args.action}, ${args.quantity}, ${sec.isin},
-            ${INVESTOR_ACCOUNT}, ${CUSTODY_ACCOUNT}, ${wasPledged}, 'sending',
+            ${INVESTOR_ACCOUNT}, ${CUSTODY_ACCOUNT},
+            ${wasPledged}, ${wasTotal}, ${wasFree}, 'sending',
             ${args.actor ?? null})
     returning id::text`;
   const id = row.id;
@@ -260,11 +303,13 @@ export async function confirm(id: string): Promise<PledgeRow> {
 
   const [row] = await sql<{
     security: string; action: PledgeAction; quantity: string;
-    was_pledged: string | null; upstream_accepted: boolean | null;
+    was_pledged: string | null; was_total: string | null; was_free: string | null;
+    upstream_accepted: boolean | null;
     upstream_message: string | null; csd_status: string | null;
     investor_account: string;
   }[]>`
     select security, action, quantity::float8::text, was_pledged::float8::text,
+           was_total::float8::text, was_free::float8::text,
            upstream_accepted, upstream_message, csd_status, investor_account
       from capx.pledge_instructions where id = ${id}::uuid`;
   if (!row) throw new Error("No such instruction.");
@@ -282,9 +327,21 @@ export async function confirm(id: string): Promise<PledgeRow> {
     ? now.pledgedBalance - was
     : was - now.pledgedBalance;
 
+  /*
+   * What else moved, for the case where the pledged balance did not.
+   *
+   * Null when the before-figure predates these columns, which is not the
+   * same as zero and must not read as "nothing changed".
+   */
+  const fellBy = (before: string | null, after: number): number | null =>
+    before === null ? null : Number(before) - after;
+
   const { status, reason } = outcomeOf({
     upstreamAccepted: row.upstream_accepted, movedBy, quantity,
+    action: row.action,
     upstreamMessage: row.upstream_message, csdStatus: row.csd_status,
+    totalFellBy: fellBy(row.was_total, now.totalBalance),
+    freeFellBy: fellBy(row.was_free, now.freeBalance),
   });
 
   await sql`

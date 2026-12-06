@@ -141,3 +141,88 @@ test("an unknown CSD status falls back to the plain shortfall", () => {
   assert.doesNotMatch(r.reason!, /queued/);
   assert.match(r.reason!, /0 of 2/);
 });
+
+// ── the shares left the account ─────────────────────────────────────────
+
+/**
+ * 5 Dec 2026, the first pledge DSE's UAT applied. A hold for 2 VODA left
+ * pledgedBalance at 0 and took totalBalance from 18 to 16 — exactly the
+ * quantity, exactly the security. Either their pledge moves shares to the
+ * pledgee rather than flagging them in place, or something else emptied the
+ * account at the same moment. Until DSE says which, neither reading may
+ * confirm a pledge.
+ */
+
+test("shares leaving the account is not confirmation", () => {
+  /* A settling sale also takes shares out. Confirming on this mints against
+     a sale, which is the unbacked-token case the whole design exists to
+     prevent. */
+  const r = outcomeOf({
+    upstreamAccepted: true, movedBy: 0, quantity: 2, action: "hold",
+    csdStatus: "SENT", totalFellBy: 2, freeFellBy: 2,
+  });
+  assert.notEqual(r.status, "confirmed");
+});
+
+test("but it says so, instead of reporting nothing happened", () => {
+  /* "queued, not applied yet" would be a lie here: something plainly
+     happened. A desk reading that waits for a lock that has already had its
+     shares taken somewhere nobody has looked. */
+  const r = outcomeOf({
+    upstreamAccepted: true, movedBy: 0, quantity: 2, action: "hold",
+    csdStatus: "SENT", totalFellBy: 2, freeFellBy: 2,
+  });
+  assert.match(r.reason!, /2 left the account against a pledge of 2/);
+  assert.match(r.reason!, /before issuing against this/);
+  assert.doesNotMatch(r.reason!, /queued/);
+});
+
+test("a pledged balance that did move wins over the total falling", () => {
+  /* If their model is the documented one after all, that is the answer and
+     the total is a side effect. */
+  const r = outcomeOf({
+    upstreamAccepted: true, movedBy: 2, quantity: 2, action: "hold",
+    totalFellBy: 2, freeFellBy: 2,
+  });
+  assert.equal(r.status, "confirmed");
+});
+
+test("a total that fell short of the quantity is not the same signal", () => {
+  /* One share of a two-share pledge leaving is not the pattern; it is some
+     other movement, and should read as the ordinary not-applied case. */
+  const r = outcomeOf({
+    upstreamAccepted: true, movedBy: 0, quantity: 2, action: "hold",
+    csdStatus: "SENT", totalFellBy: 1,
+  });
+  assert.match(r.reason!, /queued at the CSD/);
+});
+
+test("no before-figure is not a total that held steady", () => {
+  /* Rows written before was_total existed. Null must not read as zero and
+     silently route them into the ordinary branch as if nothing moved —
+     which it does here, but only because there is genuinely nothing to say. */
+  const r = outcomeOf({
+    upstreamAccepted: true, movedBy: 0, quantity: 2, action: "hold",
+    csdStatus: "SENT", totalFellBy: null,
+  });
+  assert.doesNotMatch(r.reason!, /left the account/);
+});
+
+test("a release is not read as shares leaving", () => {
+  /* A release moves shares back; the balances move the other way and this
+     check does not apply to it. */
+  const r = outcomeOf({
+    upstreamAccepted: true, movedBy: 0, quantity: 2, action: "release",
+    csdStatus: "SENT", totalFellBy: 2,
+  });
+  assert.doesNotMatch(r.reason!, /left the account/);
+});
+
+test("a refusal still ends it, whatever the balances did", () => {
+  assert.equal(
+    outcomeOf({
+      upstreamAccepted: false, movedBy: 0, quantity: 2, action: "hold", totalFellBy: 2,
+    }).status,
+    "failed",
+  );
+});

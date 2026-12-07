@@ -60,9 +60,45 @@ export function db() {
       // Serverless platforms recycle connections aggressively.
       connect_timeout: 10,
       prepare: false,
+      onnotice: logNotice,
     });
   }
   return client;
+}
+
+/*
+ * Postgres codes for "it was already there", which is the answer every
+ * `if not exists` in migrate() is asking for and getting.
+ */
+const EXPECTED_NOTICES = new Set([
+  "42P07", // relation (table or index) already exists
+  "42P06", // schema already exists
+  "42710", // object: constraint, type, trigger
+  "42701", // column already exists
+  "42P16", // invalid table definition, raised by some IF NOT EXISTS paths
+]);
+
+/**
+ * Postgres notices, minus the ones migrate() asks for on purpose.
+ *
+ * The schema is created on first use, so every cold start re-issues roughly
+ * a hundred `create ... if not exists` statements and Postgres narrates each
+ * one it skips. postgres.js prints those by default, so a single request on
+ * a fresh instance filled the log with a hundred lines of "relation
+ * \"deposits_status_idx\" already exists, skipping" — which is the system
+ * working exactly as intended, reported as if it were news.
+ *
+ * The cost was not the volume. It was that production logs became unusable
+ * for finding anything: when a partner application needed tracing, there was
+ * nothing to search through but this.
+ *
+ * Anything that is not an expected duplicate still prints. A notice about a
+ * truncated identifier or a deprecated cast is worth seeing, and silencing
+ * the channel wholesale would trade a loud log for a blind one.
+ */
+export function logNotice(n: { severity?: string; code?: string; message?: string }) {
+  if (n?.code && EXPECTED_NOTICES.has(n.code)) return;
+  console.warn(`postgres ${n?.severity ?? "NOTICE"} ${n?.code ?? ""}: ${n?.message ?? ""}`.trim());
 }
 
 let migrated: Promise<void> | null = null;

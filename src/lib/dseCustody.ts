@@ -81,6 +81,35 @@ export const dseCustodyConfigured =
   BASE_URL.length > 0 && APPLICATION_ID.length > 0 && ACCESS_SECRET.length > 0
   && STAKEHOLDER_USERNAME.length > 0 && STAKEHOLDER_PASSWORD.length > 0;
 
+/**
+ * Which CSD settings this deployment actually has, by name.
+ *
+ * Names and booleans only — never a value, and never a length, since the
+ * length of a 3-character application id narrows it usefully.
+ *
+ * Exists because "it works on my machine" was indistinguishable from "the
+ * exchange is down" for two days. The same credentials that returned a
+ * token from a laptop produced `4000 Invalid request` in production, and
+ * nothing in the running deployment could say which variable was wrong or
+ * whether one was missing at all. `vercel env pull` is no help: it returns
+ * encrypted values as empty strings, so a local diff reports every variable
+ * as blank whether it is set correctly or not.
+ */
+export const csdSettings = (): Record<string, boolean> => ({
+  DSE_CSD_BASE_URL: BASE_URL.length > 0,
+  DSE_CSD_APPLICATION_ID: APPLICATION_ID.length > 0,
+  DSE_CSD_ACCESS_SECRET: ACCESS_SECRET.length > 0,
+  DSE_CSD_STAKEHOLDER_USERNAME: STAKEHOLDER_USERNAME.length > 0,
+  DSE_CSD_STAKEHOLDER_PASSWORD: STAKEHOLDER_PASSWORD.length > 0,
+  DSE_CSD_BPID: DSE_BPID.length > 0,
+});
+
+/** The host we are pointed at. Not a secret, and the likeliest thing to be
+    wrong: UAT and production differ by one label. */
+export const csdHost = (): string | null => {
+  try { return BASE_URL ? new URL(BASE_URL).host : null; } catch { return null; }
+};
+
 export class DseCustodyError extends Error {
   constructor(
     readonly code: string,
@@ -491,6 +520,18 @@ async function requestToken(): Promise<Token> {
       `The exchange returned no usable token — ${summary}.`, last.status);
   }
   throw new DseCustodyError("auth_failed", "The token request failed.", 502);
+}
+
+/**
+ * Whether this deployment's credentials get a token, without returning one.
+ *
+ * For /api/health. Deliberately returns nothing: a health endpoint that
+ * handed back a bearer would be a credential leak dressed as a diagnostic.
+ * Goes through the ordinary path, so it shares the cache and the failure
+ * cooldown and cannot hammer the exchange with its own requests.
+ */
+export async function probeToken(): Promise<void> {
+  await authorization();
 }
 
 /**

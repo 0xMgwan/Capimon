@@ -5,6 +5,7 @@ import { treasuryConfigured, treasuryAddress, treasuryDiagnosis } from "@/lib/tr
 import { feeEnabled, FEE_BPS } from "@/lib/fees";
 import { checkSolvency } from "@/lib/solvency";
 import { capabilities, collectionRoute } from "@/lib/omnibus";
+import { dseCustodyConfigured, csdSettings, csdHost } from "@/lib/dseCustody";
 
 export const dynamic = "force-dynamic";
 
@@ -25,6 +26,25 @@ export async function GET() {
       gasEth: null as number | null,
     },
     fee: { enabled: feeEnabled, bps: FEE_BPS },
+    /*
+     * The exchange's CSD: configured, and separately whether it answers.
+     *
+     * The two came apart badly. For two days the same credentials returned
+     * a token from a laptop and `4000 Invalid request` in production, and
+     * there was no way to tell from outside whether a variable was missing,
+     * stale, or whether DSE were down — so the reconciliation panel's error
+     * got read as an outage at their end when it was ours. `vercel env
+     * pull` cannot settle it either: it returns encrypted values as empty
+     * strings, so a local diff shows every variable blank regardless.
+     */
+    csd: {
+      configured: dseCustodyConfigured,
+      settings: csdSettings(),
+      host: csdHost(),
+      /** Whether this deployment's credentials actually get a token. */
+      tokenWorks: null as boolean | null,
+      error: null as string | null,
+    },
   };
 
   if (dbConfigured) {
@@ -223,6 +243,33 @@ export async function GET() {
   }
 
   const ready = dbConfigured && ntzsConfigured && treasuryConfigured;
+  if (dseCustodyConfigured) {
+    /*
+     * Asked, not assumed. "The variables are present" and "the exchange
+     * accepts them" are different problems with different fixes, and the
+     * whole point of this block is that they looked identical from outside.
+     *
+     * A failure here is summarised, never quoted: a gateway's error page is
+     * four screens of HTML, and describeCsdFailure already reduces it to a
+     * line. It costs one token request per health check, which their own
+     * expiry (471,599s) makes cheap.
+     */
+    const c = checks.csd as Record<string, unknown>;
+    try {
+      const { probeToken } = await import("@/lib/dseCustody");
+      await probeToken();
+      c.tokenWorks = true;
+    } catch (e) {
+      c.tokenWorks = false;
+      try {
+        const { describeCsdFailure } = await import("@/lib/dseCustody");
+        c.error = describeCsdFailure(e);
+      } catch {
+        c.error = e instanceof Error ? e.message : "token request failed";
+      }
+    }
+  }
+
   return NextResponse.json(
     {
       ok: true,

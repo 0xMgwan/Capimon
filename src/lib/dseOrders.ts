@@ -85,10 +85,25 @@ export async function placeSecurityOrder(
       "sell_closed", 409);
   }
 
+  /*
+   * Verification gates both sides.
+   *
+   * It used to gate buys only, so an unverified account could still close a
+   * position — the reasoning being that nobody should be trapped in a
+   * holding they are trying to exit. CAPX's decision is that an unverified
+   * account transacts in neither direction: a sale moves money out of the
+   * platform just as a withdrawal does, and the identity behind it has not
+   * been established.
+   *
+   * The consequence is real and accepted: an account whose verification is
+   * revoked or expires cannot sell until it is approved again. That makes
+   * the review queue a dependency for existing customers, not only new
+   * ones.
+   */
+  const refusal = kycRefusal(user, side === "buy" ? "buy" : "sell");
+  if (refusal) return { ok: false, ...refusal, status: 403 };
+
   if (side === "buy") {
-    // Unverified accounts may close a position but not open one.
-    const refusal = kycRefusal(user, "buy");
-    if (refusal) return { ok: false, ...refusal, status: 403 };
 
     /*
      * Gate buys, never sells — a sell returns shares and can only improve

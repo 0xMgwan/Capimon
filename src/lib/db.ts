@@ -1247,6 +1247,21 @@ export async function migrate() {
         ],
         partners: [
           /*
+           * Where an application came from.
+           *
+           * The register endpoint is public and unauthenticated by design —
+           * somebody without a key has to be able to ask for one. The cost
+           * is that anybody can file one, and until these columns existed
+           * there was no way to tell a colleague's test harness from a
+           * stranger: two December applications with generated addresses
+           * could not be attributed either way.
+           *
+           * CAPX's desk only. A partner never sees another's, and nobody
+           * sees their own — it is an abuse signal, not account detail.
+           */
+          "applied_ip text",
+          "applied_user_agent text",
+          /*
            * Whether CAPX accepts this partner's own verification.
            *
            * Reliance on third-party KYC: the partner has identified their

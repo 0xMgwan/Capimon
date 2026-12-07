@@ -47,3 +47,4 @@ next-env.d.ts
 .env.*.local
 dse-token-probe.sh
 dse-stakeholder-probe.sh
+dse-env-sync.sh

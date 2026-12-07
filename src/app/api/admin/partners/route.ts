@@ -63,6 +63,43 @@ export async function POST(req: Request) {
     await migrate();
     const sql = db();
 
+    /*
+     * A test key, by hand.
+     *
+     * Registration no longer mints one, so this is the only way an
+     * evaluator gets to look at the API before approval. Deliberately a
+     * separate action from approval: a test key reads markets and creates
+     * customers, a live key moves money, and conflating them is how the
+     * first one ended up being handed out automatically.
+     */
+    if (body.issue === "test") {
+      const [p] = await sql<{ name: string; contact_email: string; status: string }[]>`
+        select name, contact_email, status from capx.partners where id = ${id}::uuid`;
+      if (!p) return bad("No such partner.");
+      if (p.status === "rejected" || p.status === "suspended") {
+        return bad(`${p.name} is ${p.status}. Set them back to pending first.`);
+      }
+      const key = await issueKey(id, "test", "Issued by CAPX on request");
+      void import("@/lib/mail").then((m) => m.sendMail({
+        to: p.contact_email,
+        subject: "Your CAPX test key",
+        text:
+          `${p.name} — here is a test key for the CAPX API.\n\n` +
+          `Test key: ${key}\n\n` +
+          `This is the only time it is shown; only its hash is stored, so nobody at ` +
+          `CAPX can read it back to you. It reads every market endpoint and can create ` +
+          `customers. It cannot move money.\n\n` +
+          `  export KEY=${key}\n\n` +
+          `  curl -H "Authorization: Bearer $KEY" \\\n` +
+          `    https://www.capx.broker/api/partner/v1/markets\n\n` +
+          `Docs: https://www.capx.broker/partners/docs\n` +
+          `Dashboard: https://www.capx.broker/partners/dashboard\n\n` +
+          `Keep it server-side, and rotate it from the dashboard if it leaks.`,
+      })).catch(() => {});
+      return NextResponse.json({ ok: true, test_key: key,
+        note: "Shown once here and mailed to the partner's contact address." });
+    }
+
     if (typeof body.status === "string") {
       const status = body.status as PartnerStatus;
       if (!["pending", "approved", "suspended", "rejected"].includes(status)) {

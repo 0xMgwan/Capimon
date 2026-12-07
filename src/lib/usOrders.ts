@@ -167,9 +167,11 @@ export async function placeUsOrder(
   // time; a USDC account spends USDC directly.
   const currency = input.currency === "TZS" ? "TZS" : "USDC";
 
-  // Unverified accounts may close a position but not open one.
-  if (side === "buy") {
-    const refusal = kycRefusal(user, "buy");
+  /* Both sides. See the note in dseOrders: an unverified account does not
+     transact, in either direction, and an account that loses verification
+     cannot sell until it is approved again. */
+  {
+    const refusal = kycRefusal(user, side === "buy" ? "buy" : "sell");
     if (refusal) return { ok: false, code: refusal.code, error: refusal.error };
   }
 

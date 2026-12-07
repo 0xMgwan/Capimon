@@ -130,7 +130,7 @@ export async function currentUser(): Promise<SessionUser | null> {
  * sit in their balance, and the first thing they cannot do with them is buy.
  * Buying and taking money out both need an approved verification.
  */
-export type GatedAction = "buy" | "withdraw";
+export type GatedAction = "buy" | "sell" | "withdraw";
 
 export function kycRefusal(
   user: { kycStatus?: string | null } | null,
@@ -139,7 +139,9 @@ export function kycRefusal(
   const status = user?.kycStatus ?? "none";
   if (status === "approved") return null;
 
-  const what = action === "buy" ? "buy shares" : "withdraw";
+  const what = action === "buy" ? "buy shares"
+    : action === "sell" ? "sell shares"
+    : "withdraw";
   const reason = status === "pending"
     ? `Your verification is still being reviewed. You can ${what} as soon as it is approved.`
     : status === "rejected"

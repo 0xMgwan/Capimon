@@ -8,17 +8,21 @@ export const dynamic = "force-dynamic";
  * A company applying to build on CAPX, or just asking to look at the data.
  *
  * Public and unauthenticated, because the whole point is that somebody who
- * does not have a key can ask for one. It creates a pending record and issues
- * a test key immediately — they can read markets and create customers while
- * the application is read, and can move nothing until a person approves it.
+ * does not have a key can ask for one. It creates a pending record and
+ * grants nothing: no key leaves here.
  *
- * Two intents arrive here and only the covering note differs. `evaluate` is
- * somebody deciding whether the prices, volumes and attestations are worth
- * paying for, and asking them to write a page about their funding rails
- * first is how you lose them before they have seen anything. `apply` is a
- * company asking to go live. The gate is the same either way, because what
- * separates the two is approval, not the form they filled in: a test key
- * reads everything and moves nothing, whoever holds it.
+ * It used to mint a test key on submission, on the reasoning that a test key
+ * moves no money so it could go to anyone who asked. That was wrong about
+ * what a test key does — it creates customers and files their KYC documents,
+ * so a form anybody could POST to was putting strangers' images into CAPX's
+ * review queue before a person had read the application. Both December
+ * applications did exactly that.
+ *
+ * Two intents still arrive here and only the covering note differs.
+ * `evaluate` is somebody deciding whether the prices, volumes and
+ * attestations are worth paying for; `apply` is a company asking to go live.
+ * Both now wait on a person, which costs the evaluator a few hours and costs
+ * CAPX nothing it was not already paying in review time.
  */
 export async function POST(req: Request) {
   const gate = requireDb();
@@ -41,8 +45,23 @@ export async function POST(req: Request) {
       return bad("Enter a valid contact email — this is where your key goes.");
     }
 
+    /*
+     * Where it came from, recorded rather than acted on.
+     *
+     * x-forwarded-for is a client-settable header everywhere except behind a
+     * proxy that overwrites it, which Vercel does — the leftmost entry is
+     * the client as the edge saw it. Good enough to tell a colleague's test
+     * harness from a stranger, which is all it is for; nothing is refused on
+     * it, so a spoofed value costs nothing.
+     */
+    const fwd = (req.headers.get("x-vercel-forwarded-for")
+      ?? req.headers.get("x-forwarded-for") ?? "").split(",")[0].trim();
+    const ip = fwd || req.headers.get("x-real-ip") || null;
+    const userAgent = (req.headers.get("user-agent") ?? "").slice(0, 500) || null;
+
     const expected = Number(body.expected_users);
-    const { partner, testKey } = await applyToPartner({
+    const { partner } = await applyToPartner({
+      ip, userAgent,
       name,
       contactName: body.contact_name ? String(body.contact_name).trim() : undefined,
       contactEmail,
@@ -56,73 +75,54 @@ export async function POST(req: Request) {
 
     void import("@/lib/mail").then((m) => {
       /* A person has to read this, so a person is told — and told which of
-         the two things just happened, because an evaluation waiting on
-         nobody and an application waiting on us need different attention. */
+         the two things just happened, because an evaluation and an
+         application want different attention, even though both now wait on
+         somebody at CAPX. */
       void m.sendMail({
         subject: evaluating
-          ? `CAPX: ${partner.name} is evaluating the API`
+          ? `CAPX: ${partner.name} wants to evaluate the API`
           : `CAPX: ${partner.name} applied for partner access`,
         text:
+          `${partner.name} (${contactEmail}) ` +
           (evaluating
-            ? `${partner.name} (${contactEmail}) took a test key to evaluate the market data. ` +
-              `Nothing is required of you — they can read markets, history and attestation ` +
-              `already, and can move nothing. Worth a note if you want to follow up.\n\n`
-            : `${partner.name} (${contactEmail}) has applied to build on CAPX.\n\n`) +
+            ? `asked for a test key to evaluate the market data.\n\n`
+            : `has applied to build on CAPX.\n\n`) +
           `Country: ${partner.country}\n` +
           `Website: ${partner.website ?? "—"}\n` +
           `Registration: ${partner.companyReg ?? "—"}\n` +
-          `Expected customers: ${partner.expectedUsers ?? "—"}\n\n` +
+          `Expected customers: ${partner.expectedUsers ?? "—"}\n` +
+          `From: ${ip ?? "unknown"}\n` +
+          `Agent: ${userAgent ?? "unknown"}\n\n` +
           `What they want to build:\n${partner.useCase || "—"}\n\n` +
-          (evaluating
-            ? `Nothing to approve. If they come back wanting to move money they will apply ` +
-              `properly and you will get the application then.`
-            : `They hold a test key already and can move no money until approved. ` +
-              `Approve or decline on the partners panel.`),
+          `They hold no key. Issue a test key or approve them on the partners panel; ` +
+          `until then they can read nothing and create nobody.`,
       }).catch(() => {});
 
       /*
-       * And the key itself, to them.
+       * To them: an acknowledgement, not a credential.
        *
-       * The form shows it once and that was the only copy: the dashboard
-       * authenticates with the key, and rotating one requires calling with a
-       * valid key, so somebody who closed the tab had no way back in except
-       * registering a second time under a slightly different name. Mailing it
-       * is the cheapest fix and it is the same thing approval already does
-       * with the live key.
-       *
-       * This is a credential in plain email, which is worth being deliberate
-       * about rather than silent on. A test key reads and creates customers
-       * and cannot move a shilling, it is revocable from the dashboard, and
-       * the alternative was a locked-out integrator. A live key still only
-       * ever leaves on approval.
+       * This used to carry a test key, on the reasoning that a test key
+       * moves no money. But it creates customers and files their KYC
+       * documents, so an unauthenticated form put strangers' images into
+       * CAPX's review queue before anyone had read the application. The key
+       * now follows a person's decision, and the only thing this mail owes
+       * them is to say so plainly rather than leave them waiting on a key
+       * that is never coming on its own.
        */
       void m.sendMail({
         to: contactEmail,
-        subject: "Your CAPX test key",
+        subject: "CAPX: we have your request",
         text:
-          `${partner.name} is registered on CAPX.\n\n` +
-          `Test key: ${testKey}\n\n` +
-          `It reads every market endpoint — prices, history with volume, backing and ` +
-          `attestation — against the same data CAPX's own charts are drawn from. It can ` +
-          `also create customers. It cannot move money, so there is nothing it can do ` +
-          `that costs anybody anything.\n\n` +
-          `Three calls worth making first:\n\n` +
-          `  export KEY=${testKey}\n\n` +
-          `  curl -H "Authorization: Bearer $KEY" \\\n` +
-          `    https://www.capx.broker/api/partner/v1/markets\n\n` +
-          `  curl -H "Authorization: Bearer $KEY" \\\n` +
-          `    "https://www.capx.broker/api/partner/v1/markets/CRDB/history?days=90"\n\n` +
-          `  curl -H "Authorization: Bearer $KEY" \\\n` +
-          `    https://www.capx.broker/api/partner/v1/attestation\n\n` +
+          `Thanks — ${partner.name} is recorded and a person at CAPX will read it.\n\n` +
           (evaluating
-            ? `Nothing is pending at your end. When you want to move money for real ` +
-              `customers, tell us what you are building and a person reads it — the live ` +
-              `key arrives with the approval and nothing else in your integration changes.\n\n`
-            : `A person at CAPX reads every application. You will hear back at this address, ` +
-              `and your live key arrives with the approval.\n\n`) +
-          `Docs: https://www.capx.broker/partners/docs\n` +
-          `Dashboard: https://www.capx.broker/partners/dashboard\n\n` +
-          `Keep it server-side, and rotate it from the dashboard if it leaks.`,
+            ? `You asked to evaluate the API. We issue test keys by hand rather than ` +
+              `automatically, so there is nothing in this mail to copy. You will get one ` +
+              `at this address, usually the same day.\n\n`
+            : `Your live key arrives with the approval. If you want to build against the ` +
+              `API while you wait, say so in a reply and we will send a test key.\n\n`) +
+          `A test key reads every market endpoint and can create customers; it cannot ` +
+          `move money. A live key moves real money and only ever leaves on approval.\n\n` +
+          `Docs: https://www.capx.broker/partners/docs`,
         replyTo: m.opsEmail,
       }).catch(() => {});
     }).catch(() => {});
@@ -130,10 +130,8 @@ export async function POST(req: Request) {
     return NextResponse.json({
       ok: true,
       partner: { id: partner.id, name: partner.name, slug: partner.slug, status: partner.status },
-      test_key: testKey,
-      note: "Copy the test key now — only its hash is stored, so CAPX cannot show it again. "
-          + "A copy has been mailed to the address you gave, which is the only way back to it. "
-          + "It reads markets and creates customers; it cannot move money.",
+      note: "Recorded. Keys are issued by a person, not by this form — "
+          + "you will hear at the address you gave.",
     }, { status: 201 });
   } catch (e) {
     return boom(e, "Could not record that application.");

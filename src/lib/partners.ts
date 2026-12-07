@@ -38,6 +38,9 @@ export type Partner = {
   webhookUrl: string | null;
   /** CAPX accepts this partner's own verification of their customers. */
   kycReliance: boolean;
+  /** Where the application came from. CAPX's desk only — never a partner's. */
+  appliedIp: string | null;
+  appliedUserAgent: string | null;
   createdAt: string;
 };
 
@@ -47,7 +50,9 @@ type Row = {
   company_reg: string | null; country: string; website: string | null;
   use_case: string | null; expected_users: number | null; fee_bps: number;
   max_order_tzs: string | null; max_daily_tzs: string | null;
-  webhook_url: string | null; kyc_reliance: boolean; created_at: string;
+  webhook_url: string | null; kyc_reliance: boolean;
+  applied_ip: string | null; applied_user_agent: string | null;
+  created_at: string;
 };
 
 const toPartner = (r: Row): Partner => ({
@@ -57,13 +62,15 @@ const toPartner = (r: Row): Partner => ({
   useCase: r.use_case, expectedUsers: r.expected_users, feeBps: Number(r.fee_bps ?? 0),
   maxOrderTzs: r.max_order_tzs === null ? null : Number(r.max_order_tzs),
   maxDailyTzs: r.max_daily_tzs === null ? null : Number(r.max_daily_tzs),
-  webhookUrl: r.webhook_url, kycReliance: !!r.kyc_reliance, createdAt: r.created_at,
+  webhookUrl: r.webhook_url, kycReliance: !!r.kyc_reliance,
+  appliedIp: r.applied_ip ?? null, appliedUserAgent: r.applied_user_agent ?? null,
+  createdAt: r.created_at,
 });
 
 const SELECT = `id::text, name, slug, status, contact_name, contact_email, contact_phone,
                 company_reg, country, website, use_case, expected_users, fee_bps,
                 max_order_tzs::text, max_daily_tzs::text, webhook_url, kyc_reliance,
-                created_at`;
+                applied_ip, applied_user_agent, created_at`;
 
 export const hashKey = (key: string) =>
   createHash("sha256").update(key.trim()).digest("hex");
@@ -132,17 +139,29 @@ export async function partners(): Promise<Partner[]> {
 }
 
 /**
- * Records an application. Approval is a separate, human act.
+ * Records an application. Every key is a separate, human act.
  *
- * Anyone can apply and nobody is live on applying — the row exists so there is
- * something to review, and a test key is issued immediately so they can build
- * against the API while they wait. A test key cannot move money.
+ * Anyone can apply; applying grants nothing at all. This used to mint a test
+ * key on the spot, on the reasoning that a test key moves no money so it
+ * could be handed to anyone who asked.
+ *
+ * That was wrong about what a test key does. It reads the whole market and —
+ * the part that mattered — creates customers and files their KYC documents.
+ * So an unauthenticated form submission put a stranger's images into CAPX's
+ * review queue, where a person then had to look at them. Two applications in
+ * December did exactly that, with generated addresses, and the documents
+ * reached the queue before anybody had read the application.
+ *
+ * A key now comes from a person: a test key by an explicit admin action, a
+ * live key on approval.
  */
 export async function applyToPartner(input: {
   name: string; contactName?: string; contactEmail: string; contactPhone?: string;
   companyReg?: string; country?: string; website?: string;
   useCase?: string; expectedUsers?: number;
-}): Promise<{ partner: Partner; testKey: string }> {
+  /** Where the application came from, for telling a tester from a stranger. */
+  ip?: string | null; userAgent?: string | null;
+}): Promise<{ partner: Partner }> {
   await migrate();
   const sql = db();
 
@@ -156,20 +175,15 @@ export async function applyToPartner(input: {
   const [row] = await sql<Row[]>`
     insert into capx.partners
       (name, slug, contact_name, contact_email, contact_phone, company_reg,
-       country, website, use_case, expected_users)
+       country, website, use_case, expected_users, applied_ip, applied_user_agent)
     values (${input.name}, ${slug}, ${input.contactName ?? null}, ${input.contactEmail},
             ${input.contactPhone ?? null}, ${input.companyReg ?? null},
             ${(input.country ?? "TZ").toUpperCase()}, ${input.website ?? null},
-            ${input.useCase ?? null}, ${input.expectedUsers ?? null})
+            ${input.useCase ?? null}, ${input.expectedUsers ?? null},
+            ${input.ip ?? null}, ${input.userAgent ?? null})
     returning ${sql.unsafe(SELECT)}`;
 
-  const partner = toPartner(row);
-  const { key, hash, prefix } = mintKey("test");
-  await sql`
-    insert into capx.partner_keys (partner_id, mode, label, key_hash, key_prefix)
-    values (${partner.id}::uuid, 'test', 'Initial test key', ${hash}, ${prefix})`;
-
-  return { partner, testKey: key };
+  return { partner: toPartner(row) };
 }
 
 /** Issues a key and returns it once. */

@@ -24,7 +24,9 @@ type Partner = {
   companyReg: string | null; country: string; website: string | null;
   useCase: string | null; expectedUsers: number | null;
   feeBps: number; maxOrderTzs: number | null; maxDailyTzs: number | null;
-  webhookUrl: string | null; kycReliance: boolean; createdAt: string; usage: Usage;
+  webhookUrl: string | null; kycReliance: boolean;
+  appliedIp: string | null; appliedUserAgent: string | null;
+  createdAt: string; usage: Usage;
 };
 
 type Customer = {
@@ -50,7 +52,8 @@ export function PartnersAdmin() {
   const [list, setList] = useState<Partner[] | null>(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
-  const [issued, setIssued] = useState<{ name: string; key: string } | null>(null);
+  const [issued, setIssued] = useState<
+    { name: string; key: string; mode: "live" | "test" } | null>(null);
   /* Customers are loaded per partner, on demand. */
   const [open, setOpen] = useState<string | null>(null);
   const [customers, setCustomers] = useState<Record<string, Customer[]>>({});
@@ -97,7 +100,11 @@ export function PartnersAdmin() {
       });
       const j = await r.json();
       if (!j.ok) throw new Error(j.error ?? "That did not work.");
-      if (j.live_key) setIssued({ name: p.name, key: j.live_key });
+      /* Either kind, labelled as what it is: a live key moves real money and
+         a test key does not, and a panel that shows them identically invites
+         the wrong one being pasted somewhere. */
+      if (j.live_key) setIssued({ name: p.name, key: j.live_key, mode: "live" });
+      else if (j.test_key) setIssued({ name: p.name, key: j.test_key, mode: "test" });
       await load(token);
     } catch (e) {
       setErr(e instanceof Error ? e.message : "Could not reach the server.");
@@ -156,7 +163,11 @@ export function PartnersAdmin() {
       {issued && (
         <div className="mt-6 rounded-2xl border hairline p-4">
           <div className="text-xs text-[var(--muted)]">
-            Live key for <b>{issued.name}</b> — shown once here and mailed to their contact address.
+            {issued.mode === "live" ? "Live key" : "Test key"} for <b>{issued.name}</b> —
+            {" "}shown once here and mailed to their contact address.
+            {issued.mode === "live"
+              ? " It moves real money."
+              : " It reads markets and creates customers; it cannot move money."}
           </div>
           <code className="mt-2 block break-all text-sm">{issued.key}</code>
         </div>
@@ -186,6 +197,22 @@ export function PartnersAdmin() {
                 Applied {new Date(p.createdAt).toLocaleDateString("en-GB")}
                 {p.expectedUsers ? ` · expects ${p.expectedUsers.toLocaleString()} customers` : ""}
               </p>
+              {/*
+                * Where it came from, so a colleague's test harness can be
+                * told from a stranger without a database query. Nothing is
+                * refused on it — a client can set the header — and rows
+                * recorded before this existed say so rather than showing a
+                * blank that reads as "came from nowhere".
+                */}
+              <p className="mt-0.5 font-mono text-[11px] text-[var(--muted)]">
+                {p.appliedIp ?? "origin not recorded"}
+                {p.appliedUserAgent ? (
+                  <span title={p.appliedUserAgent}>
+                    {" · "}{p.appliedUserAgent.slice(0, 48)}
+                    {p.appliedUserAgent.length > 48 ? "…" : ""}
+                  </span>
+                ) : null}
+              </p>
             </div>
             <div className="flex shrink-0 flex-wrap gap-2">
               {p.status !== "approved" && (
@@ -198,6 +225,22 @@ export function PartnersAdmin() {
                 <button onClick={() => void act(p, { status: "suspended" })} disabled={busy}
                         className="rounded-full border hairline px-4 py-2 text-xs font-medium disabled:opacity-50">
                   Suspend
+                </button>
+              )}
+              {/*
+                * A test key, by hand.
+                *
+                * Registration no longer mints one, so this is the only way an
+                * evaluator sees the API before approval. Separate from
+                * approval on purpose: a test key reads markets and creates
+                * customers, a live key moves money, and treating them as the
+                * same thing is how the first one came to be handed out to
+                * anyone who could POST a form.
+                */}
+              {p.status !== "rejected" && p.status !== "suspended" && (
+                <button onClick={() => void act(p, { issue: "test" })} disabled={busy}
+                        className="rounded-full border hairline px-4 py-2 text-xs disabled:opacity-50">
+                  Issue test key
                 </button>
               )}
               {p.status !== "rejected" && p.status !== "approved" && (

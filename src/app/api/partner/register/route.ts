@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { requireDb, bad, boom } from "@/lib/apiHelpers";
-import { applyToPartner } from "@/lib/partners";
+import { applyToPartner, applicationThrottle } from "@/lib/partners";
 
 export const dynamic = "force-dynamic";
 
@@ -42,22 +42,38 @@ export async function POST(req: Request) {
         : "Enter the company's registered name.");
     }
     if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(contactEmail)) {
-      return bad("Enter a valid contact email — this is where your key goes.");
+      return bad("Enter a valid contact email — this is where we reply.");
     }
 
     /*
-     * Where it came from, recorded rather than acted on.
+     * Where it came from — recorded, and now also rate-limited on.
      *
-     * x-forwarded-for is a client-settable header everywhere except behind a
-     * proxy that overwrites it, which Vercel does — the leftmost entry is
-     * the client as the edge saw it. Good enough to tell a colleague's test
-     * harness from a stranger, which is all it is for; nothing is refused on
-     * it, so a spoofed value costs nothing.
+     * x-forwarded-for is client-settable in general, but Vercel overwrites
+     * it at the edge, so the leftmost entry is the client as the edge saw
+     * it. That is what makes it usable for a limit here and would not be
+     * true of this code running anywhere else.
+     *
+     * Spoofing it buys little in any case: the per-address limit is a speed
+     * bump on a loop, the per-email limit still applies, and the endpoint
+     * grants nothing — the worst outcome is noise in a panel a person
+     * reads, which is the thing being defended rather than a way in.
      */
     const fwd = (req.headers.get("x-vercel-forwarded-for")
       ?? req.headers.get("x-forwarded-for") ?? "").split(",")[0].trim();
     const ip = fwd || req.headers.get("x-real-ip") || null;
     const userAgent = (req.headers.get("user-agent") ?? "").slice(0, 500) || null;
+
+    /*
+     * Checked after the shape of the request, before anything is written.
+     *
+     * A refusal here is a 429 and says what to do about it, because the
+     * person on the other end is usually someone who double-clicked or whose
+     * first attempt appeared to fail — not the loop this exists to stop.
+     */
+    const wait = await applicationThrottle({ ip, email: contactEmail });
+    if (wait) {
+      return NextResponse.json({ ok: false, error: wait }, { status: 429 });
+    }
 
     const expected = Number(body.expected_users);
     const { partner } = await applyToPartner({

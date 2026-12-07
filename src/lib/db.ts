@@ -819,6 +819,16 @@ export async function migrate() {
           confirmed_at     timestamptz
         )`;
 
+      /* The application throttle counts over these two, on every public
+         submission. Small table today; the scan is the kind of thing that is
+         cheap until the day it is not. */
+      await sql`
+        create index if not exists partners_applied_ip_idx
+          on capx.partners (applied_ip, created_at)`;
+      await sql`
+        create index if not exists partners_contact_email_idx
+          on capx.partners (lower(contact_email), created_at)`;
+
       await sql`
         create index if not exists pledge_instructions_open
           on capx.pledge_instructions (created_at)

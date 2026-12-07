@@ -139,6 +139,79 @@ export async function partners(): Promise<Partner[]> {
 }
 
 /**
+ * How many applications one source may file before it is asked to wait.
+ *
+ * Generous on purpose. The endpoint is public because somebody without a
+ * key has to be able to ask for one, so the limit exists to stop a loop
+ * filling the review panel, not to ration genuine interest. Three an hour
+ * from one address is far more than a real company files and far less than
+ * a script manages in a second.
+ */
+export const APPLY_LIMITS = { perIpPerHour: 3, perEmailPerDay: 3 } as const;
+
+/**
+ * Whether this application should wait, given what has come before it.
+ *
+ * Pure, so the thresholds can be tested without a database. Counts include
+ * rejected applications deliberately: a declined applicant who simply files
+ * again under a new name is exactly the traffic this is for, and not
+ * counting them would make declining an invitation to retry.
+ */
+export function throttleReason(seen: {
+  ipLastHour: number; emailLastDay: number;
+}): string | null {
+  if (seen.emailLastDay >= APPLY_LIMITS.perEmailPerDay) {
+    /* Named separately from the address limit because the fix differs: this
+       one is already on the desk and chasing it is the way through. */
+    return "We already have an application from this email address. "
+      + "A person reads every one — you will hear back at that address.";
+  }
+  if (seen.ipLastHour >= APPLY_LIMITS.perIpPerHour) {
+    return "That is several applications in a short time. "
+      + "Try again in an hour, or reply to the acknowledgement if something went wrong.";
+  }
+  return null;
+}
+
+/**
+ * The same question, against the applications already filed.
+ *
+ * Counted from capx.partners rather than a separate counter table: the rows
+ * being limited are the rows being counted, so there is no second store to
+ * keep in step and nothing to clean up.
+ *
+ * A missing IP is not treated as a bucket of its own. Vercel always sets
+ * the forwarded header, so null means something unusual rather than a
+ * crowd, and lumping every unknown source together would let one bad client
+ * lock out the next genuine applicant behind a proxy. The email limit still
+ * applies either way.
+ */
+export async function applicationThrottle(input: {
+  ip: string | null; email: string;
+}): Promise<string | null> {
+  await migrate();
+  const sql = db();
+
+  const [row] = await sql<{ ip_last_hour: string; email_last_day: string }[]>`
+    select
+      count(*) filter (
+        where ${input.ip}::text is not null
+          and applied_ip = ${input.ip}
+          and created_at > now() - interval '1 hour'
+      )::text as ip_last_hour,
+      count(*) filter (
+        where lower(contact_email) = ${input.email.toLowerCase()}
+          and created_at > now() - interval '1 day'
+      )::text as email_last_day
+    from capx.partners`;
+
+  return throttleReason({
+    ipLastHour: Number(row?.ip_last_hour ?? 0),
+    emailLastDay: Number(row?.email_last_day ?? 0),
+  });
+}
+
+/**
  * Records an application. Every key is a separate, human act.
  *
  * Anyone can apply; applying grants nothing at all. This used to mint a test

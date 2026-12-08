@@ -28,7 +28,7 @@ export async function GET(req: Request) {
   }
 
   try {
-    const [head, people, orders, custody, money, trail, anchored] = await Promise.all([
+    const [head, people, orders, custody, money, trail, anchored, csd] = await Promise.all([
       overview(),
       register(),
       blotter(),
@@ -38,6 +38,18 @@ export async function GET(req: Request) {
       /* Each one re-derived from the live rows as it is read, which is the
          only version of this check worth running. */
       anchors(),
+      /*
+       * What the exchange's own CSD says is pledged, which is the one figure
+       * on this page the exchange does not have to take CAPX's word for.
+       *
+       * Caught rather than awaited bare: it is the only part of this payload
+       * that leaves the building, and the CSD has been unreachable for days
+       * at a time. A portal that 500s because a third party is down is worse
+       * than one that says so on the card.
+       */
+      import("@/lib/pledges")
+        .then((m) => m.csdReconciliation())
+        .catch(() => null),
     ]);
 
     return NextResponse.json({
@@ -54,6 +66,17 @@ export async function GET(req: Request) {
       money,
       anchors: anchored,
       access: trail,
+      /* Trimmed to what the exchange needs per security. canInstruct and the
+         rest are CAPX's desk controls and mean nothing to a reader here. */
+      csd: csd && {
+        account: csd.account,
+        readable: csd.readable,
+        unreadableBecause: csd.unreadableBecause,
+        rows: csd.rows.map((r) => ({
+          symbol: r.symbol, pledged: r.pledged, free: r.free,
+          total: r.total, issued: r.issued, overIssued: r.overIssued,
+        })),
+      },
     }, { headers: { "cache-control": "no-store" } });
   } catch (e) {
     return NextResponse.json(

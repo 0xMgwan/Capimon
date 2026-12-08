@@ -6,6 +6,7 @@ import {
   Table, Td, Row, Toolbar, Stat, Cell, Fact, downloadCsv, useSearch, useSort, sorted,
   type Choice,
 } from "./dse/shared";
+import { DeskNav, type DeskSection } from "./DeskNav";
 
 /**
  * The exchange's portal onto CAPX's Dar es Salaam book.
@@ -44,6 +45,16 @@ type Security = {
   ratioPct: number | null; headroom: number | null; drift: number | null;
   backingError: string | null;
 };
+
+/** What the exchange's own CSD reports, per security. */
+type CsdRow = {
+  symbol: string; pledged: number | null; free: number | null;
+  total: number | null; issued: number; overIssued: number;
+};
+type Csd = {
+  account: string | null; readable: boolean; unreadableBecause: string | null;
+  rows: CsdRow[];
+} | null;
 
 type Overview = {
   securities: Security[];
@@ -100,6 +111,7 @@ type Access = { id: string; actor: string; action: string; subject: string | nul
 type Book = {
   actor: string; readOnly: boolean; overview: Overview; register: RegisterRow[];
   orders: Order[]; custody: Custody; money: Money; anchors: Anchor[]; access: Access[];
+  csd?: Csd;
 };
 
 type File = {
@@ -125,7 +137,6 @@ type File = {
                  createdAt: string; sentAt: string | null }[];
 };
 
-type Tab = "overview" | "register" | "orders" | "custody" | "money" | "access";
 
 const ALL: Choice = { label: "All", value: "" };
 const choices = (label: string, values: string[]): Choice[] =>
@@ -134,7 +145,6 @@ const choices = (label: string, values: string[]): Choice[] =>
 export function DseOversight() {
   const [token, setToken] = useState("");
   const [book, setBook] = useState<Book | null>(null);
-  const [tab, setTab] = useState<Tab>("overview");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [file, setFile] = useState<File | null>(null);
@@ -217,17 +227,30 @@ export function DseOversight() {
     );
   }
 
-  const counts: Record<Tab, number | null> = {
-    overview: book.overview.securities.length,
-    register: book.register.length,
-    orders: book.orders.length,
-    custody: book.custody.attestations.length + book.custody.issuance.length,
-    money: book.money.deposits.length + book.money.withdrawals.length,
-    access: book.access.length,
-  };
-  const TABS: [Tab, string][] = [
-    ["overview", "Overview"], ["register", "Register"], ["orders", "Orders"],
-    ["custody", "Custody"], ["money", "Money"], ["access", "Access log"],
+  /*
+   * The rooms of the book, in the order a supervisor works through them.
+   *
+   * Anchors on one scroll rather than tabs, matching the other desks. The
+   * whole payload already arrives in one request, so tabs were hiding
+   * content that was in the browser anyway — and a supervisor checking a
+   * holding against its attestation had to remember one tab while reading
+   * another. The counts are the hints: the useful thing to know before
+   * jumping is how much is in there.
+   */
+  const n = (x: number) => x.toLocaleString();
+  const SECTIONS: DeskSection[] = [
+    { id: "securities", label: "Securities",
+      hint: `${n(book.overview.securities.length)} listed · backing and cover` },
+    { id: "register", label: "Register",
+      hint: `${n(book.register.length)} shareholders and their holdings` },
+    { id: "orders", label: "Orders",
+      hint: `${n(book.orders.length)} trades, with the chain behind them` },
+    { id: "custody", label: "Custody",
+      hint: `${n(book.custody.attestations.length)} filings · ${n(book.custody.issuance.length)} mints` },
+    { id: "money", label: "Money",
+      hint: `${n(book.money.deposits.length + book.money.withdrawals.length)} deposits and withdrawals` },
+    { id: "access", label: "Access log",
+      hint: `${n(book.access.length)} files and documents opened` },
   ];
 
   return (
@@ -254,34 +277,38 @@ export function DseOversight() {
         what backs each token, and the money in and out.
       </p>
 
-      <div className="mt-6 flex flex-wrap gap-1.5">
-        {TABS.map(([id, label]) => (
-          <button key={id} onClick={() => setTab(id)}
-            className={`rounded-full px-3.5 py-1.5 text-[12.5px] font-medium transition-colors ${
-              tab === id ? "bg-[var(--fg)] text-[var(--bg)]" : "border hairline hover:surface"
-            }`}>
-            {label}
-            {counts[id] !== null && (
-              <span className={`tnum ml-1.5 text-[10.5px] ${
-                tab === id ? "opacity-70" : "text-[var(--muted)]"}`}>
-                {counts[id]}
-              </span>
-            )}
-          </button>
-        ))}
-      </div>
-
       {err && <p className="mt-4 text-xs text-[var(--color-down)]">{err}</p>}
 
-      {tab === "overview" && <OverviewTab o={book.overview} c={book.custody} />}
-      {tab === "register" && <RegisterTab rows={book.register} onOpen={openFile} />}
-      {tab === "orders" && (
-        <OrdersTab rows={book.orders} anchors={book.anchors ?? []} token={token}
-          onOpen={openFile} />
-      )}
-      {tab === "custody" && <CustodyTab c={book.custody} securities={book.overview.securities} />}
-      {tab === "money" && <MoneyTab m={book.money} />}
-      {tab === "access" && <AccessTab rows={book.access} />}
+      <div className="mt-6 lg:flex lg:items-start lg:gap-10">
+        <DeskNav sections={SECTIONS} title="The CAPX book"
+          subtitle="Holdings, orders, custody and money — read-only." />
+        <div className="min-w-0 flex-1">
+          <section id="securities" className="scroll-mt-24">
+            <OverviewTab o={book.overview} c={book.custody} csd={book.csd ?? null} />
+          </section>
+          <section id="register" className="mt-14 scroll-mt-24">
+            <h2 className="text-sm font-medium">Register</h2>
+            <RegisterTab rows={book.register} onOpen={openFile} />
+          </section>
+          <section id="orders" className="mt-14 scroll-mt-24">
+            <h2 className="text-sm font-medium">Orders</h2>
+            <OrdersTab rows={book.orders} anchors={book.anchors ?? []} token={token}
+              onOpen={openFile} />
+          </section>
+          <section id="custody" className="mt-14 scroll-mt-24">
+            <h2 className="text-sm font-medium">Custody</h2>
+            <CustodyTab c={book.custody} securities={book.overview.securities} />
+          </section>
+          <section id="money" className="mt-14 scroll-mt-24">
+            <h2 className="text-sm font-medium">Money</h2>
+            <MoneyTab m={book.money} />
+          </section>
+          <section id="access" className="mt-14 scroll-mt-24">
+            <h2 className="text-sm font-medium">Access log</h2>
+            <AccessTab rows={book.access} />
+          </section>
+        </div>
+      </div>
 
       {(file || fileBusy) && (
         <CustomerFile file={file} busy={fileBusy} token={token} onClose={() => setFile(null)} />
@@ -309,7 +336,7 @@ const PRIMARY_BROKER = "FIMCO";
  * them, which was on the custody tab and therefore two clicks from the
  * figure it explains.
  */
-function SecurityCard({ s, c }: { s: Security; c: Custody }) {
+function SecurityCard({ s, c, csd }: { s: Security; c: Custody; csd: CsdRow | null }) {
   /* The attestation these figures rest on: the newest in force, or the
      newest of any kind when none is, because "the last one expired in
      August" is the useful sentence and an empty space is not. */
@@ -363,6 +390,40 @@ function SecurityCard({ s, c }: { s: Security; c: Custody }) {
             : `Attestation expired ${day(s.attestationExpires)}. It backs nothing, and issuance is blocked until one is approved.`
           : "No attestation has ever been filed for this security."}
       </p>
+
+      {/*
+        * The exchange's own figures, beside CAPX's.
+        *
+        * Everything above this line is CAPX saying what it holds, with a
+        * broker's filing behind it. This row is the CSD's answer to the same
+        * question, and it is the only number on the card the reader does not
+        * have to take on trust. Where they disagree the gap is named rather
+        * than left to subtraction.
+        */}
+      <div className="mt-3 rounded-2xl border hairline p-3">
+        <div className="flex flex-wrap items-baseline justify-between gap-2">
+          <span className="eyebrow">At the exchange</span>
+          {csd === null || !csd
+            ? <span className="text-[11px] text-[var(--muted)]">not read</span>
+            : <span className="tnum text-[11px]">
+                pledged {csd.pledged === null ? "—" : qty(csd.pledged)}
+                {" · free "}{csd.free === null ? "—" : qty(csd.free)}
+                {csd.total !== null && <span className="text-[var(--muted)]">
+                  {" · "}{qty(csd.total)} held in the account</span>}
+              </span>}
+        </div>
+        {csd && csd.overIssued > 0 && (
+          <p className="mt-1.5 text-[11px] leading-relaxed text-[var(--color-down)]">
+            {qty(csd.overIssued)} issued that the CSD has not locked shares against. The filed
+            attestation is backing those tokens and the exchange is not.
+          </p>
+        )}
+        {!csd && (
+          <p className="mt-1.5 text-[11px] leading-relaxed text-[var(--muted)]">
+            The CSD did not answer for this security, so nothing here is a comparison.
+          </p>
+        )}
+      </div>
 
       <div className="mt-3 grid gap-x-8 gap-y-0 sm:grid-cols-2">
         <Fact label="Attested by">
@@ -425,7 +486,7 @@ function SecurityCard({ s, c }: { s: Security; c: Custody }) {
   );
 }
 
-function OverviewTab({ o, c }: { o: Overview; c: Custody }) {
+function OverviewTab({ o, c, csd }: { o: Overview; c: Custody; csd: Csd }) {
   const anyStale = o.securities.some((s) => !s.fresh);
   const anyDrift = o.securities.some((s) => (s.drift ?? 0) !== 0);
 
@@ -454,13 +515,34 @@ function OverviewTab({ o, c }: { o: Overview; c: Custody }) {
         attestation nobody can trace is a claim, not evidence.
       </p>
 
+      {/*
+        * Said once, loudly, rather than as "—" on every card. Nothing
+        * pledged and nothing readable look identical in a cell, and on this
+        * page they are opposite conclusions.
+        */}
+      {(!csd || !csd.readable) && (
+        <p className="mt-3 rounded-2xl border border-[var(--color-down)]/40 bg-[var(--color-down)]/[0.06] p-3.5 text-[11px] leading-relaxed text-[var(--color-down)]">
+          The CSD could not be read, so no figure below is a comparison against it — these are
+          CAPX&apos;s own numbers and the broker&apos;s filing alone.
+          {csd?.unreadableBecause ? ` ${csd.unreadableBecause}` : ""}
+        </p>
+      )}
+      {csd?.readable && csd.account && (
+        <p className="mt-3 text-[11px] text-[var(--muted)]">
+          Exchange figures read live from CSD account <span className="tnum">{csd.account}</span>.
+        </p>
+      )}
+
       {o.securities.length === 0 ? (
         <p className="mt-4 rounded-2xl border hairline p-5 text-[12px] text-[var(--muted)]">
           No DSE securities are listed yet.
         </p>
       ) : (
         <div className="mt-4 grid gap-4">
-          {o.securities.map((s) => <SecurityCard key={s.symbol} s={s} c={c} />)}
+          {o.securities.map((s) => (
+            <SecurityCard key={s.symbol} s={s} c={c}
+              csd={csd?.rows.find((r) => r.symbol === s.symbol) ?? null} />
+          ))}
         </div>
       )}
 

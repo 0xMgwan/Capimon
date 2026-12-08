@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   tzs, qty, when, day, Pill, kycTone, statusTone, Tx, Addr, Ref,
-  Table, Td, Row, Toolbar, Stat, downloadCsv, useSearch, useSort, sorted,
+  Table, Td, Row, Toolbar, Stat, Cell, Fact, downloadCsv, useSearch, useSort, sorted,
   type Choice,
 } from "./dse/shared";
 
@@ -273,7 +273,7 @@ export function DseOversight() {
 
       {err && <p className="mt-4 text-xs text-[var(--color-down)]">{err}</p>}
 
-      {tab === "overview" && <OverviewTab o={book.overview} />}
+      {tab === "overview" && <OverviewTab o={book.overview} c={book.custody} />}
       {tab === "register" && <RegisterTab rows={book.register} onOpen={openFile} />}
       {tab === "orders" && (
         <OrdersTab rows={book.orders} anchors={book.anchors ?? []} token={token}
@@ -292,7 +292,140 @@ export function DseOversight() {
 
 /* ------------------------------------------------------------------ */
 
-function OverviewTab({ o }: { o: Overview }) {
+/**
+ * The primary broker, named so a reader can see at a glance whether the
+ * shares sit where CAPX says they sit.
+ */
+const PRIMARY_BROKER = "FIMCO";
+
+/**
+ * One security, laid out as the securities desk lays it out.
+ *
+ * This was a ten-column table. The columns were all correct and a supervisor
+ * could not use them: the question an exchange actually arrives with is
+ * "who says these shares exist, when did they say it, and does the chain
+ * agree" — and that is one security read downwards, not ten securities read
+ * across. The numbers are unchanged; what is added is the provenance behind
+ * them, which was on the custody tab and therefore two clicks from the
+ * figure it explains.
+ */
+function SecurityCard({ s, c }: { s: Security; c: Custody }) {
+  /* The attestation these figures rest on: the newest in force, or the
+     newest of any kind when none is, because "the last one expired in
+     August" is the useful sentence and an empty space is not. */
+  const filings = (c?.attestations ?? [])
+    .filter((a) => a.security === s.symbol)
+    .sort((a, b) => b.issuedAt.localeCompare(a.issuedAt));
+  const filing = filings.find((a) => a.fresh) ?? filings[0] ?? null;
+
+  /* Both guarded: this is the one page where a missing field should cost a
+     dash rather than a white screen in front of the exchange. */
+  const mints = (c?.issuance ?? [])
+    .filter((i) => i.security === s.symbol)
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
+  const under = s.ratioPct !== null && s.ratioPct < 100;
+  const isPrimary = (s.custodian ?? "").trim().toUpperCase().startsWith(PRIMARY_BROKER);
+
+  return (
+    <div className={`rounded-3xl border p-5 ${
+      under || !s.fresh ? "border-[var(--color-down)]/50 bg-[var(--color-down)]/[0.05]" : "hairline"}`}>
+      <div className="flex flex-wrap items-baseline justify-between gap-3">
+        <div>
+          <span className="text-xl font-medium">{s.symbol}</span>
+          <span className="ml-2 text-sm text-[var(--muted)]">{s.name}</span>
+          <span className="ml-2 align-middle">
+            <Pill tone={s.status === "live" ? "ok" : "warn"}>{s.status}</Pill>
+          </span>
+        </div>
+        <div className={`text-2xl font-medium ${under ? "text-[var(--color-down)]" : "text-[var(--color-up)]"}`}>
+          {s.ratioPct === null
+            ? <span className="text-[var(--muted)]">—</span>
+            : <span className="tnum">{s.ratioPct.toFixed(2)}%</span>}
+        </div>
+      </div>
+
+      <div className="mt-4 grid grid-cols-2 gap-px overflow-hidden rounded-2xl bg-[var(--border)] sm:grid-cols-3 lg:grid-cols-6">
+        <Cell label="Issued" tone={s.issued === null ? "bad" : undefined}
+          title={s.backingError ?? undefined}
+          value={s.issued === null ? "unread" : qty(s.issued)} />
+        <Cell label="Held by customers" value={qty(s.held)} />
+        <Cell label="Unallocated" value={s.unallocated === null ? "—" : qty(s.unallocated)} />
+        <Cell label="Locked" value={s.locked === null ? "—" : qty(s.locked)} />
+        <Cell label="Headroom" value={s.headroom === null ? "—" : qty(s.headroom)} />
+        <Cell label="Holders" value={String(s.holders)} />
+      </div>
+
+      <p className="mt-3 text-[11px] leading-relaxed text-[var(--muted)]">
+        {s.attestationExpires
+          ? s.fresh
+            ? `Attestation in force until ${day(s.attestationExpires)}.`
+            : `Attestation expired ${day(s.attestationExpires)}. It backs nothing, and issuance is blocked until one is approved.`
+          : "No attestation has ever been filed for this security."}
+      </p>
+
+      <div className="mt-3 grid gap-x-8 gap-y-0 sm:grid-cols-2">
+        <Fact label="Attested by">
+          {s.custodian
+            ? <>{s.custodian}{isPrimary && <span className="text-[var(--muted)]"> · main broker</span>}</>
+            : <span className="text-[var(--color-down)]">nobody — awaiting {PRIMARY_BROKER}</span>}
+        </Fact>
+        <Fact label="Token">
+          <Addr address={s.token} kind="token" chainId={s.chainId} />
+        </Fact>
+        {filing && (
+          <>
+            <Fact label="Filed">
+              {day(filing.issuedAt)} → {day(filing.expiresAt)}
+              {!filing.fresh && <span className="text-[var(--color-down)]"> · expired</span>}
+            </Fact>
+            <Fact label="Shares attested">
+              <span className="tnum">{qty(filing.quantity)}</span>
+              <span className="text-[var(--muted)]"> · {qty(filing.locked)} locked</span>
+            </Fact>
+            <Fact label="Signed by">
+              {filing.signer ?? <span className="text-[var(--muted)]">not recorded</span>}
+            </Fact>
+            <Fact label="Approved by">
+              {filing.approvedBy
+                ? <>{filing.approvedBy}{filing.approvedAt && <span className="text-[var(--muted)]"> · {day(filing.approvedAt)}</span>}</>
+                : <Pill tone="warn">{filing.status}</Pill>}
+            </Fact>
+            <Fact label="Document">
+              {filing.docRef
+                ? <Ref value={filing.docRef} />
+                : <span className="text-[var(--muted)]">none filed</span>}
+            </Fact>
+          </>
+        )}
+        <Fact label="Issuance events">
+          {mints.length === 0
+            ? <span className="text-[var(--muted)]">none recorded</span>
+            : <>{mints.length}{" · last "}{day(mints[0].createdAt)}{" "}
+                {mints[0].txHash
+                  ? <Tx hash={mints[0].txHash} chainId={s.chainId} label="tx" />
+                  : <span className="text-[var(--muted)]">off-chain</span>}
+              </>}
+        </Fact>
+        {filings.length > 1 && (
+          <Fact label="Earlier filings">
+            {filings.length - 1} superseded
+          </Fact>
+        )}
+      </div>
+
+      {(s.drift ?? 0) !== 0 && (
+        <p className="mt-3 rounded-xl border border-[var(--color-down)]/40 bg-[var(--color-down)]/[0.06] px-3 py-2 text-[11px] leading-relaxed text-[var(--color-down)]">
+          Issuance drift of {qty(s.drift as number)}: the chain and the issuance log do not
+          agree. One of them records a mint the other never saw, and until they are reconciled
+          the larger figure is the one cover is measured against.
+        </p>
+      )}
+    </div>
+  );
+}
+
+function OverviewTab({ o, c }: { o: Overview; c: Custody }) {
   const anyStale = o.securities.some((s) => !s.fresh);
   const anyDrift = o.securities.some((s) => (s.drift ?? 0) !== 0);
 
@@ -311,67 +444,25 @@ function OverviewTab({ o }: { o: Overview }) {
 
       <h2 className="mt-8 text-sm font-medium">Listed securities</h2>
       <p className="mt-1 max-w-3xl text-[12px] leading-relaxed text-[var(--muted)]">
-        Each token is linked to the chain. <strong className="font-medium">Issued</strong> is what
-        exists on chain; <strong className="font-medium">held by customers</strong> is the part
-        claimed by shareholders and <strong className="font-medium">unallocated</strong> is the
-        rest, which CAPX has issued but not sold.{" "}
-        <strong className="font-medium">Locked</strong> is what the custodian confirms is
-        earmarked against them, and <strong className="font-medium">cover</strong> is locked
-        divided by issued.
+        One card per security, with the evidence behind its figures rather than beside them.{" "}
+        <strong className="font-medium">Issued</strong> is what exists on chain;{" "}
+        <strong className="font-medium">held by customers</strong> is the part claimed by
+        shareholders and <strong className="font-medium">unallocated</strong> is the rest, which
+        CAPX has issued but not sold. <strong className="font-medium">Locked</strong> is what the
+        custodian confirms is earmarked against them, and the percentage is locked divided by
+        issued. Every attestation names who signed it, who approved it and when it lapses — an
+        attestation nobody can trace is a claim, not evidence.
       </p>
 
-      <Table cols={[
-        { label: "Security" }, { label: "Token" }, { label: "Holders", align: "right" },
-        { label: "Issued", align: "right" }, { label: "Held by customers", align: "right" },
-        { label: "Unallocated", align: "right" }, { label: "Locked", align: "right" },
-        { label: "Cover", align: "right" }, { label: "Headroom", align: "right" },
-        { label: "Attestation" },
-      ]} empty="No DSE securities are listed yet.">
-        {o.securities.map((s) => (
-          <Row key={s.symbol}>
-            <Td>
-              <div className="font-medium">{s.symbol}</div>
-              <div className="text-[11px] text-[var(--muted)]">{s.name}</div>
-              <div className="mt-0.5"><Pill tone={s.status === "live" ? "ok" : "warn"}>{s.status}</Pill></div>
-            </Td>
-            <Td><Addr address={s.token} kind="token" chainId={s.chainId} /></Td>
-            <Td align="right" className="tnum">{s.holders}</Td>
-            <Td align="right" className="tnum">
-              {s.issued === null
-                ? <span className="text-[var(--color-down)]" title={s.backingError ?? ""}>unread</span>
-                : qty(s.issued)}
-            </Td>
-            <Td align="right" className="tnum">{qty(s.held)}</Td>
-            <Td align="right" className="tnum">
-              {s.unallocated === null ? "—" : qty(s.unallocated)}
-            </Td>
-            <Td align="right" className="tnum">{s.locked === null ? "—" : qty(s.locked)}</Td>
-            <Td align="right" className="tnum">
-              {s.ratioPct === null
-                ? <span className="text-[var(--muted)]">∞</span>
-                : <span style={{ color: s.ratioPct < 100 ? "var(--color-down)" : undefined }}>
-                    {s.ratioPct.toFixed(1)}%
-                  </span>}
-            </Td>
-            <Td align="right" className="tnum">{s.headroom === null ? "—" : qty(s.headroom)}</Td>
-            <Td>
-              {s.attestationExpires
-                ? <Pill tone={s.fresh ? "ok" : "bad"}>
-                    {s.fresh ? `to ${day(s.attestationExpires)}` : `expired ${day(s.attestationExpires)}`}
-                  </Pill>
-                : <Pill tone="bad">none in force</Pill>}
-              {s.custodian && (
-                <div className="mt-1 text-[11px] text-[var(--muted)]">{s.custodian}</div>
-              )}
-              {(s.drift ?? 0) !== 0 && (
-                <div className="mt-1 text-[11px] text-[var(--color-down)]">
-                  drift {qty(s.drift as number)}
-                </div>
-              )}
-            </Td>
-          </Row>
-        ))}
-      </Table>
+      {o.securities.length === 0 ? (
+        <p className="mt-4 rounded-2xl border hairline p-5 text-[12px] text-[var(--muted)]">
+          No DSE securities are listed yet.
+        </p>
+      ) : (
+        <div className="mt-4 grid gap-4">
+          {o.securities.map((s) => <SecurityCard key={s.symbol} s={s} c={c} />)}
+        </div>
+      )}
 
       {(anyStale || anyDrift) && (
         <div className="mt-3 rounded-2xl border p-3.5 text-[12px] leading-relaxed"

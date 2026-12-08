@@ -292,3 +292,35 @@ export function Stat({ label, value, sub, tone }: {
     </div>
   );
 }
+
+/**
+ * One figure in a card's strip, matching the securities desk.
+ *
+ * Separate from Stat because these sit shoulder to shoulder inside a card
+ * with hairline gaps between them, rather than floating as their own panels.
+ */
+export function Cell({ label, value, tone, title }: {
+  label: string; value: React.ReactNode; tone?: Tone; title?: string;
+}) {
+  const c = tone === "bad" ? "var(--color-down)" : tone === "ok" ? "var(--color-up)" : undefined;
+  return (
+    <div className="bg-[var(--bg)] p-3" title={title}>
+      <div className="eyebrow leading-tight">{label}</div>
+      <div className="tnum mt-1 text-sm font-medium" style={c ? { color: c } : undefined}>
+        {value}
+      </div>
+    </div>
+  );
+}
+
+/** A label and its value on one line, for the detail lists under a card. */
+export function Fact({ label, children }: {
+  label: string; children: React.ReactNode;
+}) {
+  return (
+    <div className="flex items-baseline justify-between gap-3 py-1">
+      <span className="shrink-0 text-[11px] text-[var(--muted)]">{label}</span>
+      <span className="min-w-0 text-right text-[11px]">{children}</span>
+    </div>
+  );
+}

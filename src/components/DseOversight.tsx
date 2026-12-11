@@ -50,6 +50,8 @@ type Security = {
 type CsdRow = {
   symbol: string; pledged: number | null; free: number | null;
   total: number | null; issued: number; overIssued: number;
+  /** Held at the exchange under our account but absent from our register. */
+  unregistered?: boolean;
 };
 type Csd = {
   account: string | null; readable: boolean; unreadableBecause: string | null;
@@ -487,6 +489,9 @@ function SecurityCard({ s, c, csd }: { s: Security; c: Custody; csd: CsdRow | nu
 }
 
 function OverviewTab({ o, c, csd }: { o: Overview; c: Custody; csd: Csd }) {
+  /* CSD rows with no matching security in the register. Kept out of the
+     cards above, which are keyed by our own listing. */
+  const unlisted = (csd?.rows ?? []).filter((r) => r.unregistered);
   const anyStale = o.securities.some((s) => !s.fresh);
   const anyDrift = o.securities.some((s) => (s.drift ?? 0) !== 0);
 
@@ -543,6 +548,39 @@ function OverviewTab({ o, c, csd }: { o: Overview; c: Custody; csd: Csd }) {
             <SecurityCard key={s.symbol} s={s} c={c}
               csd={csd?.rows.find((r) => r.symbol === s.symbol) ?? null} />
           ))}
+        </div>
+      )}
+
+      {unlisted.length > 0 && (
+        <div className="mt-4 rounded-2xl border hairline p-5">
+          <h3 className="text-[13px] font-medium">Held at the exchange, not listed here</h3>
+          <p className="mt-1 text-[12px] leading-relaxed text-[var(--muted)]">
+            The CSD reports these under account{" "}
+            <span className="tnum">{csd?.account}</span> but the CAPX register does not
+            name them. Nothing is issued against them, so none of it is customer-backed —
+            they are shown because a position the exchange holds in CAPX&rsquo;s name
+            should not be invisible on this page just because CAPX has not listed it.
+          </p>
+          <div className="mt-3 grid gap-2">
+            {unlisted.map((r) => (
+              <div key={r.symbol}
+                className="flex flex-wrap items-baseline gap-x-5 gap-y-1 text-[12px]">
+                <span className="font-medium">{r.symbol}</span>
+                <span className="text-[var(--muted)]">
+                  pledged <span className="tnum" style={{ color: "var(--fg)" }}>
+                    {r.pledged ?? "\u2014"}</span>
+                </span>
+                <span className="text-[var(--muted)]">
+                  free <span className="tnum" style={{ color: "var(--fg)" }}>
+                    {r.free ?? "\u2014"}</span>
+                </span>
+                <span className="text-[var(--muted)]">
+                  unpledged total <span className="tnum" style={{ color: "var(--fg)" }}>
+                    {r.total ?? "\u2014"}</span>
+                </span>
+              </div>
+            ))}
+          </div>
         </div>
       )}
 

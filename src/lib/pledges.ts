@@ -433,6 +433,14 @@ export type CsdRow = {
   overIssued: number;
   /** Locked beyond what is issued: headroom, not a breach. */
   headroom: number;
+  /**
+   * True when the CSD holds this security but our own register does not
+   * list it. Nothing is issued against it and nothing is wrong with it —
+   * but a custody view that quietly omits a position the exchange is
+   * holding in our name is the wrong way round, so it is shown and
+   * labelled rather than dropped.
+   */
+  unregistered?: boolean;
   note: string | null;
 };
 
@@ -507,6 +515,40 @@ export async function csdReconciliation(): Promise<{
       note: holdings === null
         ? "the exchange could not be read"
         : h ? null : "the account holds none of this security",
+    });
+  }
+
+  /*
+   * Anything the CSD holds that our register does not name.
+   *
+   * The loop above walks our securities and asks the exchange about each,
+   * so a holding we have never registered cannot appear in it. That is the
+   * wrong default for an oversight page: DSE pledged 22 AFRIPRISE shares
+   * under this account on 11 Dec 2026 and the panel would have shown
+   * nothing at all, which reads as "the exchange is holding nothing for
+   * CAPX" rather than "CAPX does not list this security".
+   *
+   * Issued is 0 by construction — we cannot have minted against a security
+   * we do not have — so these can never be over-issued. They are reported
+   * so that a position in our name is never silently absent.
+   */
+  const known = new Set(list.map((sec) => sec.symbol));
+  for (const h of holdings ?? []) {
+    if (known.has(h.symbol)) continue;
+    rows.push({
+      symbol: h.symbol,
+      total: h.totalBalance,
+      free: h.freeBalance,
+      pledged: h.pledgedBalance,
+      reserved: h.reservedBalance,
+      pendingSale: h.pendingSale,
+      pendingBuy: h.pendingBuy,
+      issued: 0,
+      clientHeld: 0,
+      overIssued: 0,
+      headroom: h.pledgedBalance,
+      unregistered: true,
+      note: "held at the exchange, not listed in the CAPX register",
     });
   }
 

@@ -75,6 +75,9 @@ export async function GET(req: Request) {
         rows: csd.rows.map((r) => ({
           symbol: r.symbol, pledged: r.pledged, free: r.free,
           total: r.total, issued: r.issued, overIssued: r.overIssued,
+          /* Without this the row renders as a CAPX security with nothing
+             issued against it, which is a different and alarming claim. */
+          unregistered: r.unregistered ?? false,
         })),
       },
     }, { headers: { "cache-control": "no-store" } });

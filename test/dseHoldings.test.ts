@@ -1,6 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { parseHoldings } from "../src/lib/dseCustody";
+import {
+  mergePledges, parseHoldings, parsePledgeHoldings,
+} from "../src/lib/dseCustody";
 
 /**
  * The holdings mapping, against what UAT actually returns.
@@ -102,4 +104,94 @@ test("a string quantity is still a number", () => {
   ]);
   assert.equal(h.symbol, "NMB");
   assert.equal(h.totalBalance, 40);
+});
+
+/* ------------------------------------------------- pledge/holdings -- */
+
+/**
+ * `GET /stakeholder/api/v1/pledge/holdings?cdsAccount=` — the endpoint DSE
+ * gave us on 11 Dec 2026, and the only one that reports a lock.
+ *
+ * PROD is their own response for the 22 AFRIPRISE shares they pledged by
+ * hand, pasted into WhatsApp. UAT is what the same call returns for the
+ * same account against our environment. Both are kept verbatim: the field
+ * names differ from the trading endpoint's for the same quantities, which
+ * is exactly the kind of difference that was silently read as zero for a
+ * fortnight.
+ */
+const PLEDGE_PROD = [
+  {
+    freeBalance: 0, totalBalance: 0, pledgeBalance: 22,
+    broker: "B21/C", brokerCode: "B21/C", instrument: "AFRIPRISE",
+  },
+];
+
+const PLEDGE_UAT = [
+  {
+    freeBalance: 120, totalBalance: 120, pledgeBalance: 0,
+    broker: "B21/C", brokerCode: "B21/C", instrument: "TOL",
+  },
+  {
+    freeBalance: 62, totalBalance: 62, pledgeBalance: 0,
+    broker: "B21/C", brokerCode: "B21/C", instrument: "VODA",
+  },
+];
+
+test("a pledge row names its security through `instrument`", () => {
+  const [a] = parsePledgeHoldings(PLEDGE_PROD);
+  assert.equal(a.symbol, "AFRIPRISE");
+  assert.equal(a.pledgeBalance, 22);
+});
+
+test("`pledgeBalance` is read, not the trading endpoint's `pledgedBalance`", () => {
+  /* Reading the wrong name here returns 0 — a lock reported as absent,
+     which is the direction that lets a pledged share be sold. */
+  const [a] = parsePledgeHoldings(PLEDGE_PROD);
+  assert.notEqual(a.pledgeBalance, 0);
+});
+
+test("a fully pledged holding reports no free float", () => {
+  const [a] = parsePledgeHoldings(PLEDGE_PROD);
+  assert.equal(a.freeBalance, 0);
+  /* totalBalance excludes the pledged shares: 22 held, total 0. */
+  assert.equal(a.totalBalance, 0);
+});
+
+test("an unpledged account reports every security at zero pledged", () => {
+  const rows = parsePledgeHoldings(PLEDGE_UAT);
+  assert.deepEqual(rows.map((r) => r.symbol), ["TOL", "VODA"]);
+  assert.ok(rows.every((r) => r.pledgeBalance === 0));
+});
+
+test("the pledge figure overlays the matching trading row", () => {
+  const trading = parseHoldings(UAT);
+  const merged = mergePledges(trading, parsePledgeHoldings([
+    { freeBalance: 16, totalBalance: 16, pledgeBalance: 2, instrument: "VODA" },
+  ]));
+  const voda = merged.find((h) => h.symbol === "VODA");
+  assert.equal(voda?.pledgedBalance, 2);
+  /* The trading row's own richness survives the overlay. */
+  assert.equal(voda?.brokerName, "KADOO SECURITIES COMPANY LIMITED");
+});
+
+test("a security only in the pledge response is still a holding", () => {
+  /*
+   * The AFRIPRISE case. trading/holdings/by-cds drops a holding whose
+   * shares are entirely pledged, so the merge has to carry it through from
+   * the pledge side or the lock disappears from the oversight view and the
+   * position reads as sold.
+   */
+  const merged = mergePledges([], parsePledgeHoldings(PLEDGE_PROD));
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].symbol, "AFRIPRISE");
+  assert.equal(merged[0].pledgedBalance, 22);
+});
+
+test("merging keeps trading rows that have no pledge row", () => {
+  const trading = parseHoldings(UAT);
+  const merged = mergePledges(trading, []);
+  assert.deepEqual(
+    merged.map((h) => h.symbol).sort(),
+    trading.map((h) => h.symbol).sort(),
+  );
 });

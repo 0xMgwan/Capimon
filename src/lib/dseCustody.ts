@@ -612,21 +612,50 @@ type Envelope<T> = {
   requestId?: string;
 } & Record<string, unknown>;
 
+type CallOpts = {
+  retried?: boolean;
+  /**
+   * GET sends `body` as a query string rather than a JSON body. The
+   * exchange is not consistent about this: everything under /trading and
+   * /pledge-instructions is a POST with a JSON body, but the pledge
+   * holdings reader is a GET with ?cdsAccount=.
+   */
+  method?: "GET" | "POST";
+  /**
+   * Which envelope codes mean success. 2000 everywhere except the pledge
+   * holdings reader, which answers 7000 with a perfectly good payload.
+   * Hard-coding 2000 here is what made that endpoint look broken.
+   */
+  ok?: readonly string[];
+};
+
 async function call<T>(
-  path: string, body: unknown, opts: { retried?: boolean } = {},
+  path: string, body: unknown, opts: CallOpts = {},
 ): Promise<{ data: T; requestId: string | null }> {
   const bearer = await authorization();
+  const method = opts.method ?? "POST";
+  const accepted = opts.ok ?? ["2000"];
+
+  let url = `${BASE_URL}${path}`;
+  if (method === "GET" && body && typeof body === "object") {
+    const q = new URLSearchParams();
+    for (const [k, v] of Object.entries(body as Record<string, unknown>)) {
+      if (v !== null && v !== undefined) q.set(k, String(v));
+    }
+    const qs = q.toString();
+    if (qs) url += `?${qs}`;
+  }
 
   let res: Response;
   try {
-    res = await fetch(`${BASE_URL}${path}`, {
-      method: "POST",
+    res = await fetch(url, {
+      method,
       headers: {
         authorization: `Bearer ${bearer}`,
-        "content-type": "application/json",
+        ...(method === "POST" ? { "content-type": "application/json" } : {}),
         accept: "application/json",
       },
-      body: JSON.stringify(body),
+      ...(method === "POST" ? { body: JSON.stringify(body) } : {}),
       cache: "no-store",
       signal: AbortSignal.timeout(30_000),
     });
@@ -656,7 +685,7 @@ async function call<T>(
      token. */
   if (res.status === 401) {
     forgetToken();
-    if (!opts.retried) return call<T>(path, body, { retried: true });
+    if (!opts.retried) return call<T>(path, body, { ...opts, retried: true });
     throw new DseCustodyError("unauthenticated", "The CSD rejected the token twice.", 401);
   }
 
@@ -674,7 +703,7 @@ async function call<T>(
 
   const result = String(parsed.code ?? "");
   const known = RESULT[result];
-  if (result !== "2000") {
+  if (!accepted.includes(result)) {
     throw new DseCustodyError(
       known?.code ?? "unknown_result",
       /* Their message where there is one: the full code list is still to
@@ -756,13 +785,132 @@ const symbolOf = (r: HoldingRow): string =>
  * account rather than an investor's.
  */
 export async function holdingsByCds(account: CdsAccount): Promise<SecurityHolding[]> {
-  const { data } = await call<HoldingRow[] | { holdings?: HoldingRow[] }>(
-    "/stakeholder/api/v1/trading/holdings/by-cds",
-    { cdsAccount: account },
-  );
+  /*
+   * Two endpoints, because neither one answers the whole question.
+   *
+   * trading/holdings/by-cds is the rich one — broker, price band, reserved,
+   * pending — but its rows carry no pledge figure at all, and a security
+   * whose shares are *entirely* pledged drops out of it completely. That is
+   * what happened to AFRIPRISE: 10 free shares on 5 Dec 2026, absent from
+   * the response on 6 Dec, with no zero row left behind to notice.
+   *
+   * pledge/holdings is the one that reports the lock. DSE gave us the path
+   * on 11 Dec 2026, after a fortnight in which we read `pledgedBalance` off
+   * the trading endpoint, found it pinned at 0 through two accepted pledges,
+   * and worked through three wrong theories about why.
+   *
+   * Reading only the first silently reports every pledge as missing, which
+   * is the direction that lets a pledged share be sold. So both are read and
+   * merged, and a failure on either leg throws rather than defaulting the
+   * pledge figure to zero.
+   */
+  const [rows, locks] = await Promise.all([
+    call<HoldingRow[] | { holdings?: HoldingRow[] }>(
+      "/stakeholder/api/v1/trading/holdings/by-cds",
+      { cdsAccount: account },
+    ).then(({ data }) => (Array.isArray(data) ? data : (data?.holdings ?? []))),
+    pledgeHoldings(account),
+  ]);
 
+  return mergePledges(parseHoldings(rows), locks);
+}
+
+/**
+ * Overlay the pledge figures onto the trading rows.
+ *
+ * A security that appears only in the pledge response is carried through as
+ * a holding in its own right — that is the fully-pledged case, and dropping
+ * it is how a lock becomes invisible.
+ */
+export function mergePledges(
+  holdings: SecurityHolding[], locks: PledgedHolding[],
+): SecurityHolding[] {
+  const bySymbol = new Map(locks.map((l) => [l.symbol, l]));
+  const merged = holdings.map((h) => {
+    const lock = bySymbol.get(h.symbol);
+    bySymbol.delete(h.symbol);
+    return lock ? { ...h, pledgedBalance: lock.pledgeBalance } : h;
+  });
+
+  for (const lock of bySymbol.values()) {
+    merged.push({
+      symbol: lock.symbol,
+      totalBalance: lock.totalBalance,
+      freeBalance: lock.freeBalance,
+      pledgedBalance: lock.pledgeBalance,
+      reservedBalance: 0,
+      pendingSale: 0,
+      pendingBuy: 0,
+      brokerName: lock.broker,
+      minPriceLimit: null,
+      maxPriceLimit: null,
+    });
+  }
+  return merged;
+}
+
+/* --------------------------------------------------- pledged positions -- */
+
+/** A row of `pledge/holdings` — the only place the CSD reports a lock. */
+export type PledgedHolding = {
+  symbol: string;
+  /** Shares locked against a pledge. The figure that backs issued tokens. */
+  pledgeBalance: number;
+  freeBalance: number;
+  /**
+   * The CSD's total, which EXCLUDES the pledged shares: the AFRIPRISE row
+   * DSE sent from production on 11 Dec 2026 reads total 0, free 0, pledge
+   * 22 for a holding of 22. So the shares an account really has is
+   * totalBalance + pledgeBalance, and `totalBalance` alone is the free
+   * float. Left exactly as reported rather than recomputed — an invented
+   * total would be indistinguishable from a real one in the oversight view.
+   */
+  totalBalance: number;
+  broker: string | null;
+};
+
+/**
+ * What is pledged under an account, by security.
+ *
+ * GET, query string, envelope code 7000 — none of which matches the rest of
+ * the API, so it gets its own call options rather than being bent to fit.
+ */
+export async function pledgeHoldings(account: CdsAccount): Promise<PledgedHolding[]> {
+  const { data } = await call<HoldingRow[] | { holdings?: HoldingRow[] }>(
+    "/stakeholder/api/v1/pledge/holdings",
+    { cdsAccount: account },
+    /* 2000 is allowed alongside 7000 so that an exchange that later
+       normalises its codes does not read as a failure. */
+    { method: "GET", ok: ["7000", "2000"] },
+  );
   const rows = Array.isArray(data) ? data : (data?.holdings ?? []);
-  return parseHoldings(rows);
+  return parsePledgeHoldings(rows);
+}
+
+/**
+ * Their field names, which differ from the trading endpoint's for the same
+ * quantities: `instrument` not `securityId`, `pledgeBalance` not
+ * `pledgedBalance`. The trading names are accepted as fallbacks in case the
+ * two are reconciled later, but the pledge names lead.
+ */
+export function parsePledgeHoldings(rows: HoldingRow[]): PledgedHolding[] {
+  return rows
+    .map((r: HoldingRow) => ({
+      symbol: (str(r.instrument) ?? symbolOf(r)).toUpperCase(),
+      pledgeBalance: num(r.pledgeBalance ?? r.pledgedBalance),
+      freeBalance: num(r.freeBalance),
+      totalBalance: num(r.totalBalance),
+      broker: str(r.broker) ?? str(r.brokerCode),
+    }))
+    .filter((h: PledgedHolding) => h.symbol !== "");
+}
+
+/** What is pledged for one security, or null if the account has no row. */
+export async function pledgedOf(
+  account: CdsAccount, symbol: string,
+): Promise<PledgedHolding | null> {
+  const want = symbol.toUpperCase();
+  return (await pledgeHoldings(account)).find((h) => h.symbol === want) ?? null;
 }
 
 /**

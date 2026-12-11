@@ -490,6 +490,22 @@ export async function migrate() {
         )`;
 
       /*
+       * The securities DSE last told us exist.
+       *
+       * Only one DSE endpoint enumerates the market, and it is the live
+       * session feed — which answers "No data available.." outside a
+       * session. The universe therefore collapsed to nothing every night,
+       * every weekend and every holiday, and with it the whole price board:
+       * not a stale board, an empty one. Each non-empty answer is kept here
+       * so the quiet hours show yesterday's closes instead of nothing.
+       */
+      await sql`
+        create table if not exists capx.dse_universe (
+          symbol  text primary key,
+          seen_at timestamptz not null default now()
+        )`;
+
+      /*
        * Every price the oracle has published, read back from its events.
        *
        * The chart's last line of defence when the exchange is down: CAPX's own

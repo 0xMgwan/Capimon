@@ -789,15 +789,17 @@ export async function holdingsByCds(account: CdsAccount): Promise<SecurityHoldin
    * Two endpoints, because neither one answers the whole question.
    *
    * trading/holdings/by-cds is the rich one — broker, price band, reserved,
-   * pending — but its rows carry no pledge figure at all, and a security
-   * whose shares are *entirely* pledged drops out of it completely. That is
-   * what happened to AFRIPRISE: 10 free shares on 5 Dec 2026, absent from
-   * the response on 6 Dec, with no zero row left behind to notice.
+   * pending. Its rows do carry a `pledgedBalance`, so the field name we read
+   * there was never wrong; the figure has simply stayed 0 through two
+   * accepted pledge instructions and a manual one. And a security whose
+   * shares are *entirely* pledged drops out of that response altogether:
+   * AFRIPRISE held 10 free shares on 5 Dec 2026 and was absent on 6 Dec,
+   * with no zero row left behind to notice. A reader that cannot
+   * distinguish a lock from a sale is no use for custody.
    *
    * pledge/holdings is the one that reports the lock. DSE gave us the path
-   * on 11 Dec 2026, after a fortnight in which we read `pledgedBalance` off
-   * the trading endpoint, found it pinned at 0 through two accepted pledges,
-   * and worked through three wrong theories about why.
+   * on 11 Dec 2026 with their own production response for a manual pledge:
+   * AFRIPRISE total 0, free 0, pledge 22.
    *
    * Reading only the first silently reports every pledge as missing, which
    * is the direction that lets a pledged share be sold. So both are read and

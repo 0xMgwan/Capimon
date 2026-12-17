@@ -58,6 +58,11 @@ export async function POST(req: Request) {
   const settled = await settleStablecoinDeposits().catch(
     (e) => ({ error: e instanceof Error ? e.message : "settle failed" }));
 
+  /* US shares sent in from outside, which wait on the same safe head. */
+  const { settleShareDeposits } = await import("@/lib/shareDeposits");
+  const shares = await settleShareDeposits().catch(
+    (e) => ({ error: e instanceof Error ? e.message : "share settle failed" }));
+
   /*
    * And the mobile-money collections, which had the same problem for a
    * different reason.
@@ -78,7 +83,7 @@ export async function POST(req: Request) {
     .then((r) => ({ checked: r.checked, results: r.results }))
     .catch((e) => ({ error: e instanceof Error ? e.message : "collections failed" }));
 
-  return NextResponse.json({ ok: true, settled, collections },
+  return NextResponse.json({ ok: true, settled, shares, collections },
     { headers: { "cache-control": "no-store" } });
 }
 

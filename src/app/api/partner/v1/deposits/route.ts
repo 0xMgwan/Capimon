@@ -119,6 +119,39 @@ export const POST = partnerRoute(
      * log, never from the request, so a wrong figure here credits nothing
      * wrong.
      */
+    /*
+     * US shares sent to the CAPX treasury, rather than cash to the omnibus.
+     *
+     * Same idea — the partner names who a transfer belongs to and the chain
+     * says how much it was — but a different address and a different
+     * custody, so it is asked for by name with `token: "SHARES"`.
+     */
+    if (body.tx_hash && String(body.token ?? "").toUpperCase() === "SHARES") {
+      const { creditShareTransfer } = await import("@/lib/shareDeposits");
+      const r = await creditShareTransfer({
+        userId: customer.id, txHash: String(body.tx_hash), partnerId: caller.partner.id,
+      });
+      if (!r.ok) {
+        const { status, ok, ...rest } = r; void ok;
+        return send({ ok: false, ...rest }, status);
+      }
+      return send({
+        ok: true,
+        deposit: {
+          id: r.depositId, user_id: customer.id, reference: ref, route: "share-transfer",
+          status: r.state === "pending" ? "pending" : "settled",
+          asset: r.security, ticker: r.ticker, qty: r.qty, from_address: r.from,
+          tx_hash: r.txHash, waiting_for: r.state === "pending" ? r.waitingFor ?? null : null,
+        },
+        note: r.state === "pending"
+          ? "Recorded and claimed. The shares are credited automatically once the block is safe on "
+            + "Ethereum, usually within a few minutes, and deposit.credited fires then. Do not "
+            + "resubmit."
+          : "Credited. The shares arrive with no cost basis, because CAPX cannot know what was paid "
+            + "for them elsewhere.",
+      }, r.state === "pending" ? 202 : 200);
+    }
+
     if (body.tx_hash) {
       /*
        * The trade, handed over with the transfer.

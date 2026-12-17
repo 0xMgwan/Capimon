@@ -1089,6 +1089,32 @@ export async function migrate() {
         )`;
 
       /*
+       * US shares that arrived as a B20 transfer to the treasury.
+       *
+       * Apart from capx.deposits because that table is cash-shaped through
+       * and through — amount_tzs is not null, usdc_credited is a dollar
+       * figure — and a share count squeezed into either would be read as
+       * money by every report that sums them.
+       *
+       * One transaction credits one customer, ever: the unique index on the
+       * hash is the replay guard, exactly as funding_tx is for cash.
+       */
+      await sql`
+        create table if not exists capx.share_deposits (
+          id           uuid primary key default gen_random_uuid(),
+          user_id      uuid not null references capx.users(id) on delete cascade,
+          security     text not null,
+          qty          numeric(38,18) not null,
+          tx_hash      text not null,
+          from_address text not null,
+          block        bigint not null,
+          partner_id   uuid,
+          status       text not null default 'pending',
+          created_at   timestamptz not null default now(),
+          settled_at   timestamptz
+        )`;
+
+      /*
        * Columns added after a table first shipped.
        *
        * `create table if not exists` is a no-op on an existing table, so a new
@@ -1539,6 +1565,10 @@ export async function migrate() {
       await sql`create index if not exists password_resets_user_idx
                   on capx.password_resets(user_id, created_at desc)`;
       await sql`create index if not exists deposits_status_idx on capx.deposits(status)`;
+      await sql`create unique index if not exists share_deposits_tx_idx
+                  on capx.share_deposits (lower(tx_hash))`;
+      await sql`create index if not exists share_deposits_pending_idx
+                  on capx.share_deposits (status) where status = 'pending'`;
       /* The duplicate check reads this on every settlement pass. */
       await sql`create index if not exists deposits_ntzs_ref_idx
                   on capx.deposits(ntzs_reference) where ntzs_reference is not null`;

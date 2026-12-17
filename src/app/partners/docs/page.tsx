@@ -166,9 +166,9 @@ const GROUPS: { title: string; blurb: string; endpoints: Endpoint[] }[] = [
     blurb: "Where to send stablecoin, and in what. Read it rather than hardcoding the address — it is served live from the omnibus account, and a copy in your config is the one field where being out of date means sending money somewhere CAPX is not watching.",
     endpoints: [
       { method: "GET", path: "/v1/settlement",
-        what: "The CAPX omnibus address on Base, and the tokens it accepts.",
-        returns: "chain, omnibus_address, tokens[] with contract addresses and decimals, and the steps to credit a customer.",
-        note: "Send only NTZS or USDC on Base. Anything else is not credited and cannot be returned automatically. omnibus_address is null if it could not be read — try again rather than falling back to a cached value." },
+        what: "The CAPX omnibus address on Base and the tokens it accepts, and the address US shares are deposited to.",
+        returns: "chain, omnibus_address, tokens[] with contract addresses and decimals, share_deposit_address and share_tokens[], and the steps to credit a customer.",
+        note: "Send only NTZS or USDC on Base to omnibus_address, and only US share tokens to share_deposit_address — they are different wallets. Anything sent to the wrong one is not credited and cannot be returned automatically. omnibus_address is null if it could not be read — try again rather than falling back to a cached value." },
     ],
   },
   {
@@ -180,11 +180,11 @@ const GROUPS: { title: string; blurb: string; endpoints: Endpoint[] }[] = [
         body: [
           ["user", "required"],
           ["tx_hash", "required. The Base transaction that moved the tokens to the CAPX omnibus wallet."],
-          ["token", "NTZS (default) or USDC"],
+          ["token", "NTZS (default), USDC, or SHARES for US shares sent to share_deposit_address"],
           ["buy_on_arrival", "optional { security, side?, amount?, currency? } — the order to place the moment the deposit is credited. Omit amount to spend the whole deposit."],
         ],
         returns: "202 with status pending while the block is not yet safe, then 201 / status settled once it is. The amount is read from the transaction itself.",
-        note: "For partners whose customers already hold nTZS — no collection, no prompt. The amount credited is whatever the Transfer log actually carries, never the figure in your request, and the recipient must be the omnibus wallet. Nothing is credited on your word; this is read from the chain." },
+        note: "For partners whose customers already hold nTZS — no collection, no prompt. The amount credited is whatever the Transfer log actually carries, never the figure in your request, and the recipient must be the omnibus wallet. Nothing is credited on your word; this is read from the chain. With `token: \"SHARES\"` the same holds for US shares: the share and quantity are read from the transaction, and only a direct transfer signed by the wallet the shares came from counts — a swap whose output lands at CAPX is refused, as is a smart-contract wallet whose transaction a bundler signed. One security per transaction. Shares arrive with no cost basis, and deposit.credited fires when they are credited, including from a later sweep." },
       { method: "", path: "— buy_on_arrival",
         what: "Hand over the transfer and the trade in one call.",
         note: "If the block is already safe the order executes inline and the response carries it. Otherwise it is held and runs the moment the deposit is credited, and you are told over the webhook — there is no response left to report into by then. Two things to pass on to your customer: the fill is at the price when it executes, not when you submitted, which on a volatile US name is a real difference over the minute it waits; and an order that fails never costs the deposit — the money is credited and stays as their cash, with the reason on the deposit and an order.failed webhook." },

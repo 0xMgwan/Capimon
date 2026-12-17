@@ -1,6 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { parseDestination, MIN_WITHDRAWAL_USDC, MIN_WITHDRAWAL_TZS } from "../src/lib/walletWithdrawal";
+import {
+  parseDestination, MIN_WITHDRAWAL_USDC, MIN_WITHDRAWAL_TZS,
+  usSecurity, shareQuantity, MIN_WITHDRAWAL_SHARES,
+} from "../src/lib/walletWithdrawal";
 
 /**
  * Checking a withdrawal address, without a chain.
@@ -80,4 +83,51 @@ test("the shilling minimum is in shillings, not dollars", () => {
     "a TZS floor below a hundred is almost certainly a USD number in the wrong field");
   assert.ok(MIN_WITHDRAWAL_TZS > MIN_WITHDRAWAL_USDC,
     "shillings are worth far less than dollars, so the floor must be a larger number");
+});
+
+/* ------------------------------------------------------------- shares -- */
+
+test("a US share is found by token symbol or by ticker, in any case", () => {
+  for (const spelling of ["AAPLc", "aaplc", "AAPL", "aapl", "  AAPL "]) {
+    assert.equal(usSecurity(spelling)?.symbol, "AAPLc", `${JSON.stringify(spelling)} is Apple`);
+  }
+});
+
+test("a Dar es Salaam share or nonsense is not a US share, so it cannot leave this way", () => {
+  for (const s of ["CRDB", "NMB", "", "USDC", "TZS", "not a stock"]) {
+    assert.equal(usSecurity(s), null, `${JSON.stringify(s)} must be refused`);
+  }
+});
+
+test("the quantity debited is the quantity sent, as one exact decimal string", () => {
+  const r = shareQuantity(0.1, 18);
+  assert.deepEqual(r, { ok: true, text: "0.1", qty: 0.1 },
+    "no float noise like 0.100000000000000006 between ledger and chain");
+});
+
+test("digits beyond the token's precision are dropped, never rounded up", () => {
+  const r = shareQuantity(1.23456789, 6) as { text: string; qty: number };
+  assert.equal(r.text, "1.234567", "rounding up would send more than was debited");
+  assert.equal(r.qty, 1.234567);
+});
+
+test("whole shares need no decimal point", () => {
+  assert.equal((shareQuantity("3", 18) as { text: string }).text, "3");
+  assert.equal((shareQuantity(2.0, 18) as { text: string }).text, "2");
+});
+
+test("zero, negatives, junk and dust are refused with a reason", () => {
+  for (const bad of [0, -1, "abc", NaN, Infinity, MIN_WITHDRAWAL_SHARES / 10]) {
+    const r = shareQuantity(bad, 18);
+    assert.equal(r.ok, false, `${String(bad)} must be refused`);
+    assert.ok((r as { error: string }).error.length > 0);
+  }
+});
+
+test("the minimum itself prints as a plain decimal, so it can be sent", () => {
+  assert.equal(shareQuantity(MIN_WITHDRAWAL_SHARES, 18).ok, true);
+});
+
+test("a quantity finer than the token can hold is refused, not sent as zero", () => {
+  assert.equal(shareQuantity(0.000001, 4).ok, false);
 });

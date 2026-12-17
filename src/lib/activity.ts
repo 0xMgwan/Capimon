@@ -264,6 +264,10 @@ export async function userActivity(userId: string, limit = 120): Promise<Activit
     if (typeof meta.quoteId === "string") refs.push({ label: "Quote", value: meta.quoteId });
     if (e.ref) refs.push({ label: "Reference", value: e.ref });
     if (typeof meta.destination === "string") refs.push({ label: "Sent to", value: meta.destination });
+    /* Written back once a wallet withdrawal confirms, so the receipt can prove it. */
+    if (typeof meta.txHash === "string") {
+      refs.push({ label: "Transaction", value: meta.txHash, href: basescan(meta.txHash) });
+    }
 
     /*
      * A dividend is not a cash movement and must not be drawn as one.

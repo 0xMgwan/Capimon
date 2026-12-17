@@ -64,6 +64,56 @@ export const POST = partnerRoute(
      */
     if (toAddress) {
       /*
+       * Shares, when a security is named.
+       *
+       * A US holding leaves custody as the B20 token itself, to a wallet the
+       * customer controls. Named by `security` and `qty` so it cannot be
+       * confused with a cash amount: sending either cash field alongside is
+       * refused rather than one of them being ignored.
+       */
+      if (body.security !== undefined) {
+        if (body.amount_usdc !== undefined || body.amount_tzs !== undefined) {
+          return sendFail(fail("one_asset",
+            "Send `security` and `qty` for shares, or a cash amount — not both."));
+        }
+        if (body.qty === undefined) {
+          return sendFail(fail("qty_required", "Send `qty`, the number of shares to withdraw."));
+        }
+        const idemShares = (req.headers.get("idempotency-key") ?? "").trim();
+        const keyShares = idemShares
+          ? `${caller.partner.id}:${idemShares}`
+          : `${caller.partner.id}:${customer.id}:${toAddress.toLowerCase()}:${String(body.security)}:`
+            + `${String(body.qty)}:${Math.floor(Date.now() / 1000)}`;
+
+        const { withdrawSharesToWallet } = await import("@/lib/walletWithdrawal");
+        const result = await withdrawSharesToWallet({
+          userId: customer.id, security: String(body.security), qty: body.qty as number,
+          to: toAddress, key: keyShares, via: `partner:${caller.partner.slug}`,
+        });
+
+        if (!result.ok) {
+          const { status, ok, ...rest } = result; void ok;
+          return send({ ok: false, ...rest }, status);
+        }
+
+        const { emit } = await import("@/lib/partners");
+        void emit(caller.partner.id, "withdrawal.sent", {
+          user_id: customer.id, reference: ref, asset: result.security,
+          amount: result.qty, to_address: result.to, tx_hash: result.txHash,
+        }).catch(() => {});
+
+        return send({
+          ok: true, status: "sent", asset: result.security, ticker: result.ticker,
+          qty: result.qty, to_address: result.to,
+          tx_hash: result.txHash, explorer: result.explorer,
+          note: "The shares were sent as the B20 token on Base from the CAPX treasury. The customer "
+              + "holds them in that wallet now, and CAPX no longer does. Nothing was sold, so no "
+              + "gain is booked. There is no CAPX fee; the network fee is ours. It is final once "
+              + "mined — there is no recall.",
+        });
+      }
+
+      /*
        * Which token, decided by which amount was named.
        *
        * A wallet can hold both, so the address cannot say what to send. The

@@ -1,10 +1,13 @@
 import "server-only";
-import { isAddress, getAddress, formatUnits, parseUnits } from "viem";
+import {
+  isAddress, getAddress, formatUnits, parseUnits, BaseError, ContractFunctionRevertedError,
+} from "viem";
 import { publicClient } from "./chain";
-import { USDC_BASE } from "./assets";
+import { USDC_BASE, ASSETS, type AssetMeta } from "./assets";
 import { b20Abi } from "./abis";
 import { balanceOf, record } from "./ledger";
-import { signer, treasuryAddress, ensureTreasuryFunded } from "./treasury";
+import { signer, treasuryAddress, treasuryWrite, ensureTreasuryFunded } from "./treasury";
+import { canonicalSecurity } from "./transfers";
 
 /**
  * Paying a dollar balance out to a wallet instead of to a phone.
@@ -243,12 +246,12 @@ async function refund(userId: string, usdc: number, key: string, reason: string)
  */
 async function alertStranded(
   userId: string, amount: number, to: string, key: string, reason: string,
-  asset: "USDC" | "TZS" = "USDC",
+  asset: string = "USDC",
 ) {
   const { sendMail } = await import("./mail");
   const pretty = asset === "TZS"
     ? `${Math.round(amount).toLocaleString()} TZS (as nTZS)`
-    : `${amount} USDC`;
+    : `${amount} ${asset}`;
   const where = asset === "TZS"
     ? "Check the omnibus wallet's recent transfers and the nTZS transfers log"
     : "Check the treasury's recent transactions on Basescan";
@@ -403,5 +406,273 @@ export async function withdrawNtzsToWallet(input: {
     }]).catch(() => null);
     return { ok: false, code: "withdrawal_failed",
       error: `${message} Nothing was sent and the balance is unchanged.`, status: 502 };
+  }
+}
+
+/* ---------------------------------------------------------- shares out -- */
+
+/**
+ * The smallest share withdrawal.
+ *
+ * Small enough that nobody is refused a real holding. It also keeps every
+ * quantity printable as a plain decimal: below a millionth JavaScript writes
+ * numbers in exponent form, and "1e-7" is not something a token amount can
+ * be parsed from.
+ */
+export const MIN_WITHDRAWAL_SHARES = 0.000001;
+
+/**
+ * The US security a caller means, whichever spelling they used.
+ *
+ * Accepts the token's symbol (NVDAc) or the company's ticker (NVDA), in any
+ * case, because a partner integrating this will reach for the ticker and is
+ * right to. The answer is always the registry entry, so the ledger is debited
+ * under the exact `asset` it credited the shares to.
+ *
+ * Only the US board. A Dar es Salaam share is a CSD-registered security whose
+ * token only moves between investors the registry has approved, so sending one
+ * to an arbitrary wallet is a different conversation and not this function.
+ */
+export function usSecurity(requested: string): AssetMeta | null {
+  const bySymbol = canonicalSecurity(requested, ASSETS.map((a) => a.symbol));
+  if (bySymbol) return ASSETS.find((a) => a.symbol === bySymbol) ?? null;
+  const byTicker = canonicalSecurity(requested, ASSETS.map((a) => a.ticker));
+  return byTicker ? ASSETS.find((a) => a.ticker === byTicker) ?? null : null;
+}
+
+/**
+ * A share quantity as the exact decimal string that is debited and sent.
+ *
+ * One string serves both, so the ledger and the chain cannot disagree about
+ * how many shares left. Digits beyond the token's own precision are dropped,
+ * never rounded up: rounding up sends a fraction more than was debited.
+ */
+export function shareQuantity(qty: unknown, decimals: number):
+  { ok: true; text: string; qty: number } | { ok: false; error: string } {
+  const n = Number(qty);
+  if (!Number.isFinite(n) || n <= 0) {
+    return { ok: false, error: "The quantity must be a positive number of shares." };
+  }
+  if (n < MIN_WITHDRAWAL_SHARES) {
+    return { ok: false, error: `The smallest share withdrawal is ${MIN_WITHDRAWAL_SHARES} of a share.` };
+  }
+  const plain = String(n);
+  if (!/^\d+(\.\d+)?$/.test(plain)) {
+    return { ok: false, error: "That quantity could not be read as a plain decimal." };
+  }
+  const [whole, frac = ""] = plain.split(".");
+  const kept = frac.slice(0, Math.max(0, decimals)).replace(/0+$/, "");
+  const text = kept ? `${whole}.${kept}` : whole;
+  const out = Number(text);
+  if (!(out > 0)) {
+    return { ok: false, error: "That quantity is smaller than the token can represent." };
+  }
+  return { ok: true, text, qty: out };
+}
+
+export type ShareWithdrawalResult =
+  | { ok: true; txHash: `0x${string}`; security: string; ticker: string; qty: number;
+      to: `0x${string}`; explorer: string }
+  | { ok: false; code: string; error: string; status: number };
+
+/**
+ * Sends a customer's US shares out of custody to a wallet they name.
+ *
+ * The shares already exist as B20 tokens in the treasury. Every client
+ * position is backed one for one by them, which is what solvency checks. So
+ * a withdrawal is the USDC exit with a different token: debit the customer's
+ * claim, and have the treasury transfer the tokens that backed it. Owed and
+ * held fall together, so the solvency picture does not move.
+ *
+ * ## What is different from dollars
+ *
+ * Two things, both checked before anything is debited.
+ *
+ * Units. The ledger counts shares; the token moves raw units, and the two
+ * differ by the B20 multiplier that every split and dividend adjusts. The
+ * conversion is asked of the token itself (`toRawBalance`) rather than done
+ * in floating point here, so it matches to the last unit what the token will
+ * count as having left.
+ *
+ * Permission. A tokenised equity is a regulated instrument and its issuer may
+ * limit who can hold it. The transfer is simulated from the treasury first,
+ * so a destination the token would refuse is refused here, with the customer
+ * still holding everything, rather than discovered as a revert after the
+ * debit.
+ *
+ * ## What the customer keeps
+ *
+ * Nothing is sold, so nothing is realised: the debit carries no price, which
+ * is how cost-basis replay knows to remove the basis without booking a gain.
+ * Moving shares to your own wallet is not a disposal.
+ */
+export async function withdrawSharesToWallet(input: {
+  userId: string;
+  security: string;
+  qty: number | string;
+  to: string;
+  key: string;
+  via?: string;
+}): Promise<ShareWithdrawalResult> {
+  const refuseShares = (code: string, error: string, status = 400): ShareWithdrawalResult =>
+    ({ ok: false, code, error, status });
+
+  const dest = parseDestination(input.to);
+  if (!dest.ok) return refuseShares("bad_destination", dest.error);
+
+  const asset = usSecurity(String(input.security ?? ""));
+  if (!asset) {
+    return refuseShares("unsupported_security",
+      `${String(input.security ?? "").trim() || "That"} cannot be sent to a wallet. `
+      + "Only US shares can be withdrawn onchain for now.", 400);
+  }
+
+  const treasury = treasuryAddress();
+  if (!treasury) return refuseShares("not_configured", "No treasury is configured.", 503);
+
+  /* The token's own precision decides how finely a quantity can be sent. */
+  let decimals: number;
+  try {
+    decimals = Number(await publicClient.readContract({
+      address: asset.token, abi: b20Abi, functionName: "decimals",
+    }));
+  } catch {
+    return refuseShares("chain_unreadable",
+      "The share token could not be read just now. Nothing was sent; try again.", 503);
+  }
+
+  const parsed = shareQuantity(input.qty, decimals);
+  if (!parsed.ok) return refuseShares("bad_quantity", parsed.error);
+  const qty = parsed.qty;
+
+  const held = await balanceOf(input.userId, asset.symbol).catch(() => null);
+  if (held === null) {
+    return refuseShares("balance_unreadable",
+      "The customer's holding could not be read just now. Nothing was sent; try again.", 503);
+  }
+  if (qty > held + 1e-9) {
+    return refuseShares("insufficient_shares",
+      `That customer holds ${held.toLocaleString(undefined, { maximumFractionDigits: 8 })} `
+      + `${asset.ticker}.`, 409);
+  }
+
+  /*
+   * Ledger shares to token units, by the token's arithmetic.
+   *
+   * `scaledBalanceOf` is what the treasury's holding reads as in shares, so
+   * the share count parsed at the token's decimals is a scaled amount, and
+   * `toRawBalance` turns it into what `transfer` moves.
+   */
+  let raw: bigint;
+  try {
+    const scaled = parseUnits(parsed.text, decimals);
+    raw = (await publicClient.readContract({
+      address: asset.token, abi: b20Abi, functionName: "toRawBalance", args: [scaled],
+    })) as bigint;
+  } catch {
+    return refuseShares("chain_unreadable",
+      "The share token could not be read just now. Nothing was sent; try again.", 503);
+  }
+  if (raw <= 0n) {
+    return refuseShares("bad_quantity", "That quantity is smaller than the token can send.");
+  }
+
+  /*
+   * Before anything is debited, ask the chain whether this transfer would go
+   * through. A revert here is a definite no from the token: the treasury is
+   * short, or the issuer does not allow that holder. Either way the customer
+   * still holds everything and is told plainly.
+   */
+  try {
+    await publicClient.simulateContract({
+      account: treasury, address: asset.token, abi: b20Abi,
+      functionName: "transfer", args: [dest.address, raw],
+    });
+  } catch (e) {
+    const reverted = e instanceof BaseError
+      && e.walk((err) => err instanceof ContractFunctionRevertedError) !== null;
+    if (reverted) {
+      return refuseShares("transfer_refused",
+        `The ${asset.ticker} token would not accept this transfer to that address, so nothing `
+        + "was sent and the shares are still in the account. The issuer may restrict which "
+        + "wallets can hold it. Try a different wallet, or contact CAPX.", 422);
+    }
+    return refuseShares("chain_unreadable",
+      "The transfer could not be checked against the chain just now. Nothing was sent; try again.",
+      503);
+  }
+
+  /* The basis that goes back with the shares if they have to be returned. */
+  const { positionCosts } = await import("./pnl");
+  const pos = await positionCosts(input.userId).then((m) => m.get(asset.symbol)).catch(() => null);
+  const avgCost = pos && pos.avgCost > 0 ? pos.avgCost : null;
+
+  /* Debited first, for the reason at the top of this file. */
+  const ref = `share-withdrawal:${input.key}`;
+  const debit = await record([{
+    userId: input.userId, kind: "withdrawal", asset: asset.symbol, amount: `-${parsed.text}`,
+    ref,
+    /* No price: this is not a sale, so replay removes the basis and books nothing. */
+    metadata: { destination: dest.address, chain: "base", token: asset.token, currency: "USD",
+                ...(input.via ? { via: input.via } : {}) },
+  }]);
+  if (debit.duplicate) {
+    return refuseShares("already_submitted",
+      "A withdrawal with this key was already accepted. Check the activity for it rather "
+      + "than sending a second one.", 409);
+  }
+
+  const giveBack = (reason: string) => record([{
+    userId: input.userId, kind: "adjustment", asset: asset.symbol, amount: parsed.text,
+    ref: `${ref}:refund`,
+    /* Back at what they cost, so the refund restores the basis the debit removed. */
+    metadata: { reason, currency: "USD", ...(avgCost ? { price: avgCost } : {}) },
+  }]).catch(() => null);
+
+  let broadcast = false;
+  try {
+    /* Through the treasury's nonce queue, so it cannot collide with an order. */
+    const hash = await treasuryWrite({
+      address: asset.token, abi: b20Abi, functionName: "transfer", args: [dest.address, raw],
+    });
+    broadcast = true;
+
+    const receipt = await publicClient.waitForTransactionReceipt({ hash });
+    if (receipt.status !== "success") {
+      await giveBack("the share transfer reverted onchain");
+      return refuseShares("transfer_reverted",
+        "The transfer reverted onchain and the shares have been returned to the account.", 502);
+    }
+
+    const { db } = await import("./db");
+    await db()`
+      update capx.ledger_entries
+         set metadata = metadata || ${JSON.stringify({ txHash: hash })}::jsonb
+       where ref = ${ref}`.catch(() => null);
+
+    const { notify } = await import("./notify");
+    const pretty = qty.toLocaleString(undefined, { maximumFractionDigits: 8 });
+    await notify({
+      userId: input.userId, kind: "withdrawal", ref, asset: asset.symbol,
+      title: `Sent ${pretty} ${asset.ticker} to your wallet`,
+      body: `To ${dest.address.slice(0, 6)}…${dest.address.slice(-4)} on Base.`,
+      url: "/activity",
+    }).catch(() => {});
+
+    return {
+      ok: true, txHash: hash, security: asset.symbol, ticker: asset.ticker, qty,
+      to: dest.address, explorer: `https://basescan.org/tx/${hash}`,
+    };
+  } catch (e) {
+    const message = e instanceof Error ? e.message : "The withdrawal did not go through.";
+    if (!broadcast) {
+      await giveBack(message);
+      return refuseShares("withdrawal_failed",
+        `${message} Nothing was sent and the shares are still in the account.`, 502);
+    }
+    await alertStranded(input.userId, qty, dest.address, input.key, message, asset.symbol);
+    return refuseShares("withdrawal_uncertain",
+      "The transfer was broadcast but its outcome could not be confirmed. The shares stay "
+      + "debited and CAPX is checking it — do not retry, as that would send twice.", 502);
   }
 }

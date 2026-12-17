@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useT } from "@/lib/i18n";
 import { useCapimonAccount } from "@/lib/useCapimonAccount";
 import { BY_SYMBOL } from "@/lib/assets";
@@ -14,7 +14,10 @@ import { BY_SYMBOL } from "@/lib/assets";
  * Two destinations, chosen up front because they are different acts. To a
  * CAPX account the claim moves and the shares stay in custody. To a wallet
  * the token itself leaves, on Base, and CAPX no longer holds it — US shares
- * only for now, so only those are offered in that mode.
+ * only for now, so only those are offered in that mode, and only to a wallet
+ * the customer has linked by signature. Those are offered as choices rather
+ * than a box to paste into, because a pasted address is how shares get sent
+ * to the wrong one.
  *
  * The confirm step is deliberate. A send is the one thing here that cannot be
  * undone by doing the opposite — a wrong buy can be sold back, a wrong send
@@ -43,6 +46,18 @@ export function SendShares({ positions }: { positions: Position[] }) {
   /* Made when the customer confirms, so a retry is the same withdrawal. */
   const [confirmKey, setConfirmKey] = useState<string | null>(null);
   const [done, setDone] = useState<{ qty: number; ticker: string; to: string; explorer?: string } | null>(null);
+  /* Linked wallets, loaded the first time wallet mode is opened. */
+  const [linked, setLinked] = useState<string[] | null>(null);
+
+  useEffect(() => {
+    if (mode !== "wallet" || linked !== null) return;
+    let live = true;
+    fetch("/api/account/transfer/deposit", { cache: "no-store" })
+      .then((r) => r.json())
+      .then((j) => { if (live) setLinked(j.ok ? j.linked_wallets ?? [] : []); })
+      .catch(() => { if (live) setLinked([]); });
+    return () => { live = false; };
+  }, [mode, linked]);
 
   const held = positions.filter((p) => p.qty > 0);
   if (!held.length) return null;
@@ -55,7 +70,8 @@ export function SendShares({ positions }: { positions: Position[] }) {
   const amount = Number(qty);
   const tooMuch = !!chosen && Number.isFinite(amount) && amount > chosen.qty;
   const address = to.trim();
-  const addressOk = mode === "account" || ADDRESS.test(address);
+  const addressOk = mode === "account"
+    || (ADDRESS.test(address) && !!linked?.some((w) => w.toLowerCase() === address.toLowerCase()));
   const ready = !!chosen && !!address && addressOk
     && Number.isFinite(amount) && amount > 0 && !tooMuch;
 
@@ -177,7 +193,7 @@ export function SendShares({ positions }: { positions: Position[] }) {
                 {address}
               </p>
               <p className="mt-2 text-[11px] leading-relaxed text-[var(--color-down)]">
-                {t("Check every character. Shares sent to a wrong address, or to an exchange that does not support this token on Base, cannot be recovered.")}
+                {t("Make sure this wallet can hold tokens on Base. Shares sent onchain cannot be recalled.")}
               </p>
               <div className="mt-3 grid grid-cols-2 gap-2">
                 <button onClick={() => setConfirmKey(null)} disabled={busy}
@@ -206,23 +222,43 @@ export function SendShares({ positions }: { positions: Position[] }) {
                 ))}
               </div>
 
-              <label className="mt-3 block">
-                <span className="text-[11px] uppercase tracking-wide text-[var(--muted)]">
-                  {t("To")}
-                </span>
-                <input
-                  value={to} onChange={(e) => setTo(e.target.value)}
-                  placeholder={mode === "wallet" ? t("Wallet address on Base, 0x…") : t("Their email or @handle")}
-                  spellCheck={false} autoComplete="off"
-                  className={`mt-1 w-full rounded-xl border hairline bg-transparent px-3.5 py-2.5 text-sm outline-none focus:border-[var(--color-accent)] ${
-                    mode === "wallet" ? "font-mono" : ""}`}
-                />
-                {mode === "wallet" && address && !addressOk && (
-                  <span className="mt-1 block text-[11px] text-[var(--color-down)]">
-                    {t("That is not a valid address. It should be 42 characters starting 0x.")}
+              {mode === "wallet" ? (
+                <div className="mt-3">
+                  <span className="text-[11px] uppercase tracking-wide text-[var(--muted)]">
+                    {t("To your wallet")}
                   </span>
-                )}
-              </label>
+                  {linked === null ? (
+                    <p className="mt-1 text-[13px] text-[var(--muted)]">{t("Loading…")}</p>
+                  ) : linked.length === 0 ? (
+                    <p className="mt-1 text-[13px] text-[var(--muted)]">
+                      {t("Link a wallet first, so CAPX knows it is yours.")}{" "}
+                      <a href="/settings" className="underline underline-offset-2">{t("Link a wallet in Settings")}</a>
+                    </p>
+                  ) : (
+                    <div className="mt-1 grid gap-1.5">
+                      {linked.map((w) => (
+                        <button key={w} onClick={() => setTo(w)}
+                                className={`rounded-xl border hairline px-3.5 py-2.5 text-left font-mono text-xs transition-colors ${
+                                  address.toLowerCase() === w.toLowerCase()
+                                    ? "bg-[var(--fg)] text-[var(--bg)]" : "hover:surface"}`}>
+                          {w}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <label className="mt-3 block">
+                  <span className="text-[11px] uppercase tracking-wide text-[var(--muted)]">
+                    {t("To")}
+                  </span>
+                  <input
+                    value={to} onChange={(e) => setTo(e.target.value)}
+                    placeholder={t("Their email or @handle")}
+                    className="mt-1 w-full rounded-xl border hairline bg-transparent px-3.5 py-2.5 text-sm outline-none focus:border-[var(--color-accent)]"
+                  />
+                </label>
+              )}
 
               <label className="mt-3 block">
                 <span className="flex items-baseline justify-between text-[11px] uppercase tracking-wide text-[var(--muted)]">

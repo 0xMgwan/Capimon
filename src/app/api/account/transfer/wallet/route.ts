@@ -32,6 +32,21 @@ export async function POST(req: Request) {
     if (!to) return bad("Which wallet? Paste an address on Base.", "destination_required");
 
     /*
+     * Only to a wallet this account has proved it controls.
+     *
+     * CAPX's rule for self-custody (walletLink.ts) is that a tokenised share
+     * is only ever sent to an address bound by signature to a verified
+     * account, so "who holds it" keeps one answer. It also means a stolen
+     * session cannot empty a portfolio to an address of the thief's choosing
+     * without first signing for that address with its key.
+     */
+    const { isLinked } = await import("@/lib/walletLink");
+    if (!(await isLinked(user.id, to))) {
+      return bad("Link that wallet to your account first, in Settings. CAPX only sends shares "
+        + "to wallets you have proved are yours.", "wallet_not_linked", 403);
+    }
+
+    /*
      * Scoped to this user, so a key cannot reach anyone else's withdrawal.
      * A missing key still works; it just is not protected against a retry.
      */

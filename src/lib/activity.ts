@@ -155,7 +155,10 @@ export async function userActivity(userId: string, limit = 120): Promise<Activit
           metadata: Record<string, unknown>; created_at: string }[]>`
       select id::text, kind, asset, amount::text, ref, metadata, created_at
         from capx.ledger_entries
-       where user_id = ${userId}::uuid and kind in ('withdrawal', 'adjustment')
+       where user_id = ${userId}::uuid
+         and (kind in ('withdrawal', 'adjustment')
+              /* Shares sent in from a wallet. Cash deposits have their own table above. */
+              or (kind = 'deposit' and asset not in ('USDC', 'TZS')))
        order by created_at desc limit ${limit}`,
   ]);
 
@@ -308,7 +311,8 @@ export async function userActivity(userId: string, limit = 120): Promise<Activit
 
     items.push({
       id: `ledger:${e.id}`,
-      kind: isDividend ? "dividend" : e.kind === "adjustment" ? "adjustment" : "withdrawal",
+      kind: isDividend ? "dividend" : e.kind === "adjustment" ? "adjustment"
+        : e.kind === "deposit" ? "deposit" : "withdrawal",
       direction: amount >= 0 ? "in" : "out",
       label,
       // A ledger entry is written once the movement has happened, so there is
@@ -336,6 +340,9 @@ export async function userActivity(userId: string, limit = 120): Promise<Activit
             + "as dollars in your balance."
         : typeof meta.reason === "string" ? meta.reason
         : typeof meta.note === "string" ? meta.note
+        : e.kind === "deposit"
+          ? "Sent in from your wallet. CAPX cannot know what you paid for these elsewhere, so "
+            + "they carry no cost basis."
         : e.kind === "adjustment"
           ? `${amount >= 0 ? "Added to" : "Taken from"} your balance by the CAPX desk.`
           : null,

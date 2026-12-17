@@ -10,6 +10,7 @@ import { KycPrompt } from "./KycPrompt";
 import { WalletLinkPrompt } from "./WalletLinkPrompt";
 import { RecurringBuys } from "./RecurringBuys";
 import { SendShares } from "./SendShares";
+import { ReceiveShares } from "./ReceiveShares";
 import { useDse } from "@/lib/useDse";
 import { useMarkets } from "@/lib/useMarkets";
 import { usd, costLabel } from "@/lib/format";
@@ -248,6 +249,10 @@ export function CustodialPortfolio() {
                   </Reveal>
         ) : null}
       />
+
+      {/* Outside the holdings, because bringing shares in is one way to
+          start holding any — an empty portfolio still needs this. */}
+      <ReceiveShares />
 
     </div>
   );
